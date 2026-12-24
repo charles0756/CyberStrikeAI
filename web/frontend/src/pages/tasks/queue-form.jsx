@@ -6,7 +6,10 @@ import { useT } from '../../lib/i18n';
 import { activeProjectOptions } from '../../lib/project-options';
 import { useAuth } from '../../lib/auth';
 import { Drawer, toastError, toastSuccess } from '../../components/ui';
-import { AGENT_MODES, HITL_POLICIES, SCHEDULE_MODES, errText } from './helpers';
+import { agentProfileOptions, useAgentProfiles } from '../../lib/agent-profiles';
+import {
+    agentModeOptions, hitlPolicyOptions, scheduleModeOptions, errText
+} from './helpers';
 
 const { Text } = Typography;
 
@@ -17,6 +20,7 @@ const EMPTY = {
     projectId: '',
     collectionId: '',
     agentMode: 'single',
+    agentProfile: '',
     hitlPolicy: '',
     scheduleMode: 'manual',
     cronExpr: '',
@@ -35,6 +39,7 @@ export default function QueueFormModal({ visible, onCancel, onCreated }) {
     const [collections, setCollections] = useState([]);
     const [assetTotal, setAssetTotal] = useState(null);
     const [saving, setSaving] = useState(false);
+    const agentProfiles = useAgentProfiles();
 
     useEffect(() => {
         if (!visible) return;
@@ -64,7 +69,7 @@ export default function QueueFormModal({ visible, onCancel, onCreated }) {
         api.get('/assets/collections', { project_id: form.projectId })
             .then(payload => { if (!cancelled) setCollections(Array.isArray(payload?.collections) ? payload.collections : []); })
             .catch(() => { if (!cancelled) setCollections([]); });
-        api.get('/assets', { project_id: form.projectId, page: 1, page_size: 1 })
+        api.get('/assets', { project_id: form.projectId, page: 1, page_size: 1, sync_project_scope: 1 })
             .then(payload => { if (!cancelled) setAssetTotal(Number.isFinite(Number(payload?.total)) ? Number(payload.total) : 0); })
             .catch(() => { if (!cancelled) setAssetTotal(null); });
         return () => { cancelled = true; };
@@ -100,6 +105,7 @@ export default function QueueFormModal({ visible, onCancel, onCreated }) {
                 projectId: form.projectId || '',
                 collectionId: form.collectionId || '',
                 agentMode: form.agentMode || 'single',
+                ...(form.agentProfile && form.agentMode !== 'single' ? { agentProfile: form.agentProfile } : {}),
                 hitlPolicy: form.hitlPolicy || '',
                 scheduleMode: form.scheduleMode === 'cron' ? 'cron' : 'manual',
                 cronExpr: form.scheduleMode === 'cron' ? form.cronExpr.trim() : '',
@@ -166,15 +172,27 @@ export default function QueueFormModal({ visible, onCancel, onCreated }) {
                     <Select
                         value={form.agentMode}
                         style={{ width: '100%' }}
-                        optionList={AGENT_MODES}
-                        onChange={value => update({ agentMode: value })}
+                        optionList={agentModeOptions(t)}
+                        onChange={value => update({ agentMode: value, agentProfile: '' })}
                     />
                     <Text type="tertiary" size="small">{t('batchImportModal.agentModeHint', null, '与对话页一致：Pi 单代理，或 Deep / Plan-Execute / Supervisor（后三种需已启用多代理）。')}</Text>
                 </div>
+                {form.agentMode !== 'single' && agentProfiles.profiles.some(item => item.mode === form.agentMode) && (
+                    <div className="task-form-field">
+                        <Text strong size="small">{t('agentProfiles.label', null, '编排配置')}</Text>
+                        <Select
+                            value={form.agentProfile}
+                            style={{ width: '100%' }}
+                            optionList={agentProfileOptions(agentProfiles.profiles, t, { mode: form.agentMode })}
+                            onChange={value => update({ agentProfile: value || '' })}
+                        />
+                        <Text type="tertiary" size="small">{t('agentProfiles.queueHint', null, '指定后队列中的任务由该编排器执行，只委派其限定的子智能体。')}</Text>
+                    </div>
+                )}
             </div>
 
             <div className="task-form-field">
-                <Text strong size="small">资产范围</Text>
+                <Text strong size="small">{t('assets.scopeLabel', null, '资产范围')}</Text>
                 {collections.length ? (
                     <Select
                         value={form.collectionId}
@@ -182,18 +200,22 @@ export default function QueueFormModal({ visible, onCancel, onCreated }) {
                         disabled={!form.projectId}
                         optionList={[{
                             value: '',
-                            label: assetTotal == null ? '资产库中该项目的全部资产' : `资产库中该项目的全部资产（${assetTotal}）`
+                            label: assetTotal == null
+                                ? t('tasks.allProjectAssets', null, '资产库中该项目的全部资产')
+                                : t('tasks.allProjectAssetsCount', { count: assetTotal }, `资产库中该项目的全部资产（${assetTotal}）`)
                         }, ...collections.map(item => ({ value: item.id, label: `${item.name}（${item.member_count || 0}）` }))]}
                         onChange={value => update({ collectionId: value || '' })}
                     />
                 ) : (
                     <Text type="tertiary" size="small">
                         {form.projectId
-                            ? (assetTotal == null ? '资产库中该项目的全部资产' : `资产库中该项目的全部资产（${assetTotal}）`)
-                            : '选择项目后，使用资产库里该项目的资产。'}
+                            ? (assetTotal == null
+                                ? t('tasks.allProjectAssets', null, '资产库中该项目的全部资产')
+                                : t('tasks.allProjectAssetsCount', { count: assetTotal }, `资产库中该项目的全部资产（${assetTotal}）`))
+                            : t('tasks.selectProjectForAssets', null, '选择项目后，使用资产库里该项目的资产。')}
                     </Text>
                 )}
-                <Text type="tertiary" size="small">与对话、深度测评共用资产库。只有信息收集保存过检索结果时，才需要从中缩小范围。</Text>
+                <Text type="tertiary" size="small">{t('tasks.assetScopeHint', null, '与对话、深度测评共用资产库。只有信息收集保存过检索结果时，才需要从中缩小范围。')}</Text>
             </div>
 
             <div className="task-form-field">
@@ -213,7 +235,7 @@ export default function QueueFormModal({ visible, onCancel, onCreated }) {
                     <Select
                         value={form.hitlPolicy}
                         style={{ width: '100%' }}
-                        optionList={HITL_POLICIES}
+                        optionList={hitlPolicyOptions(t)}
                         onChange={value => update({ hitlPolicy: value })}
                     />
                 </div>
@@ -236,7 +258,7 @@ export default function QueueFormModal({ visible, onCancel, onCreated }) {
                     <Select
                         value={form.scheduleMode}
                         style={{ width: '100%' }}
-                        optionList={SCHEDULE_MODES}
+                        optionList={scheduleModeOptions(t)}
                         onChange={value => update({ scheduleMode: value })}
                     />
                 </div>

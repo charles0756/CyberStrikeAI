@@ -91,6 +91,15 @@ func permissionAlternativesForRequest(method, path string) []string {
 func permissionForRequest(method, fullPath string) string {
 	path := strings.TrimPrefix(fullPath, "/api")
 	switch {
+	case path == "/evidence/request", path == "/evidence/import":
+		return "agent:execute"
+	case path == "/evidence/:id/bind":
+		return "vulnerability:write"
+	case strings.HasPrefix(path, "/evidence"):
+		if method == http.MethodDelete {
+			return "monitor:delete"
+		}
+		return "monitor:read"
 	case strings.HasPrefix(path, "/plugins/"):
 		return pluginPermission(method, path)
 	case path == "/rbac/me":
@@ -157,6 +166,15 @@ func permissionForRequest(method, fullPath string) string {
 	case path == "/mcp":
 		return "mcp:execute"
 	case strings.HasPrefix(path, "/external-mcp"):
+		if method == http.MethodGet || method == http.MethodHead {
+			return "mcp:read"
+		}
+		return "mcp:write"
+	case path == "/asm/tasks/:id/import-assets":
+		return "asset:write"
+	case path == "/asm/tasks/:id/import-vulnerabilities":
+		return "vulnerability:write"
+	case strings.HasPrefix(path, "/asm"):
 		if method == http.MethodGet || method == http.MethodHead {
 			return "mcp:read"
 		}
@@ -316,6 +334,9 @@ func isMutationMethod(method string) bool {
 }
 
 func isProcessGlobalMutationPath(path string) bool {
+	if strings.HasPrefix(path, "/config/operations") || strings.HasPrefix(path, "/config/backup") {
+		return true
+	}
 	if strings.HasPrefix(path, "/system/update") {
 		// One installation, one source tree: an assigned/own-scoped session must not be able to
 		// move the code every other user is running.

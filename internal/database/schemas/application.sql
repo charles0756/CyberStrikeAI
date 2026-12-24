@@ -4,6 +4,7 @@ CREATE TABLE assets (
     id TEXT PRIMARY KEY,
     dedup_key TEXT NOT NULL UNIQUE,
     project_id TEXT,
+    manually_unbound INTEGER NOT NULL DEFAULT 0,
     host TEXT NOT NULL DEFAULT '',
     ip TEXT NOT NULL DEFAULT '',
     port INTEGER NOT NULL DEFAULT 0,
@@ -36,6 +37,14 @@ CREATE TABLE assets (
     last_scan_queue_id TEXT NOT NULL DEFAULT '',
     last_scan_task_id TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS asset_suppressions (
+    scope_project_id TEXT NOT NULL DEFAULT '',
+    dedup_key TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT 'deleted',
+    updated_at DATETIME NOT NULL,
+    PRIMARY KEY (scope_project_id, dedup_key)
 );
 
 CREATE TABLE attack_chain_edges (
@@ -102,7 +111,8 @@ CREATE TABLE batch_task_queues (
     completed_at DATETIME,
     current_index INTEGER NOT NULL DEFAULT 0,
     owner_user_id TEXT,
-    collection_id TEXT
+    collection_id TEXT,
+    agent_profile TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE batch_tasks (
@@ -254,7 +264,10 @@ CREATE TABLE conversations (
     pinned INTEGER DEFAULT 0,
     webshell_connection_id TEXT,
     project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
-    owner_user_id TEXT
+    owner_user_id TEXT,
+    agent_profile TEXT NOT NULL DEFAULT '',
+    archived INTEGER NOT NULL DEFAULT 0,
+    archived_at DATETIME
 );
 
 CREATE TABLE hitl_conversation_configs (
@@ -302,6 +315,7 @@ CREATE TABLE messages (
     role TEXT NOT NULL,
     content TEXT NOT NULL,
     mcp_execution_ids TEXT,
+    turn_started_at DATETIME,
     created_at DATETIME NOT NULL,
     updated_at DATETIME NOT NULL,
     reasoning_content TEXT,
@@ -395,7 +409,8 @@ CREATE TABLE projects (
     pinned INTEGER NOT NULL DEFAULT 0,
     created_at DATETIME NOT NULL,
     updated_at DATETIME NOT NULL,
-    owner_user_id TEXT
+    owner_user_id TEXT,
+    default_agent_profile TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE project_lessons (
@@ -627,9 +642,24 @@ CREATE TABLE vulnerability_retests (
 CREATE TABLE vulnerability_cases (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL DEFAULT '',
+    assessment_id TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL,
     reason TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT '',
+    severity_reason TEXT NOT NULL DEFAULT '',
+    report_markdown TEXT NOT NULL DEFAULT '',
+    report_version INTEGER NOT NULL DEFAULT 0,
+    updated_at DATETIME,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS vulnerability_case_blocks (
+    left_id TEXT NOT NULL REFERENCES vulnerabilities(id) ON DELETE CASCADE,
+    right_id TEXT NOT NULL REFERENCES vulnerabilities(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (left_id, right_id)
 );
 
 CREATE TABLE vulnerability_case_events (
@@ -850,6 +880,8 @@ CREATE INDEX idx_chat_upload_artifacts_conversation ON chat_upload_artifacts(con
 
 CREATE INDEX idx_chat_upload_artifacts_owner ON chat_upload_artifacts(owner_user_id);
 
+CREATE INDEX idx_conversations_archived ON conversations(archived);
+
 CREATE INDEX idx_conversations_pinned ON conversations(pinned);
 
 CREATE INDEX idx_conversations_project_id ON conversations(project_id);
@@ -961,6 +993,12 @@ CREATE INDEX idx_workflow_runs_workflow ON workflow_runs(workflow_id);
 CREATE UNIQUE INDEX uq_workflow_package_imports_actor_key ON workflow_package_imports(actor_user_id, idempotency_key);
 
 CREATE UNIQUE INDEX uq_workflow_package_imports_inspection_success ON workflow_package_imports(inspection_id) WHERE result IN ('created','overwritten','renamed','kept_existing','skipped_identical');
+
+-- Committed with project deletion so interrupted filesystem cleanup can be retried.
+CREATE TABLE project_deletion_cleanup (
+    project_id TEXT PRIMARY KEY,
+    manifest TEXT NOT NULL
+);
 
 -- Retain roots across configuration changes so conversation deletion removes all copies.
 CREATE TABLE pi_session_roots (
@@ -1109,6 +1147,71 @@ CREATE TABLE IF NOT EXISTS deep_assessment_finding_reviews (
  reason TEXT NOT NULL, evidence_json TEXT NOT NULL, created_at DATETIME NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_assessment_finding_reviews ON deep_assessment_finding_reviews(vulnerability_id,created_at,id);
+
+CREATE TABLE IF NOT EXISTS deep_assessment_hypotheses (
+ id TEXT PRIMARY KEY,
+ task_id TEXT NOT NULL REFERENCES deep_assessments(id) ON DELETE CASCADE,
+ hypothesis TEXT NOT NULL,
+ direction TEXT NOT NULL DEFAULT '',
+ status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','closed')),
+ close_reason TEXT NOT NULL DEFAULT '',
+ new_evidence TEXT NOT NULL DEFAULT '',
+ reopen_reason TEXT NOT NULL DEFAULT '',
+ updated_round INTEGER NOT NULL DEFAULT 0,
+ updated_at DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assessment_hypotheses_task ON deep_assessment_hypotheses(task_id,status,updated_at);
+
+CREATE TABLE IF NOT EXISTS deep_assessment_capabilities (
+ id TEXT PRIMARY KEY,
+ task_id TEXT NOT NULL REFERENCES deep_assessments(id) ON DELETE CASCADE,
+ step_id TEXT NOT NULL DEFAULT '',
+ status TEXT NOT NULL DEFAULT 'held' CHECK(status IN ('held','required','closed')),
+ holder TEXT NOT NULL,
+ verb TEXT NOT NULL,
+ object TEXT NOT NULL,
+ precondition TEXT NOT NULL DEFAULT '',
+ evidence_note TEXT NOT NULL,
+ confidence TEXT NOT NULL CHECK(confidence IN ('observed','inferred')),
+ verified INTEGER NOT NULL DEFAULT 0,
+ proving_json TEXT NOT NULL DEFAULT '[]',
+ assets_json TEXT NOT NULL DEFAULT '[]',
+ close_reason TEXT NOT NULL DEFAULT '',
+ updated_at DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assessment_capabilities_task ON deep_assessment_capabilities(task_id,status,updated_at);
+
+CREATE TABLE IF NOT EXISTS deep_assessment_discovery_artifacts (
+ task_id TEXT NOT NULL REFERENCES deep_assessments(id) ON DELETE CASCADE,
+ surface TEXT NOT NULL,
+ host TEXT NOT NULL DEFAULT '',
+ wordlist TEXT NOT NULL DEFAULT '',
+ entries_tested INTEGER NOT NULL DEFAULT 0,
+ nested_paths_json TEXT NOT NULL DEFAULT '[]',
+ parameters_tested_json TEXT NOT NULL DEFAULT '[]',
+ method_matrix_json TEXT NOT NULL DEFAULT '[]',
+ static_docs_js_json TEXT NOT NULL DEFAULT '[]',
+ evidence_receipt_id TEXT NOT NULL DEFAULT '',
+ step_id TEXT NOT NULL DEFAULT '',
+ updated_at DATETIME NOT NULL,
+ PRIMARY KEY(task_id,surface)
+);
+
+CREATE TABLE IF NOT EXISTS deep_assessment_credentials (
+ id TEXT PRIMARY KEY,
+ task_id TEXT NOT NULL REFERENCES deep_assessments(id) ON DELETE CASCADE,
+ label TEXT NOT NULL,
+ role_tag TEXT NOT NULL DEFAULT '',
+ auth_kind TEXT NOT NULL DEFAULT 'password' CHECK(auth_kind IN ('password','cookie','bearer','header','api_key','other')),
+ username TEXT NOT NULL DEFAULT '',
+ target_scope TEXT NOT NULL DEFAULT '',
+ secret_ciphertext TEXT NOT NULL,
+ secret_hint TEXT NOT NULL DEFAULT '',
+ notes TEXT NOT NULL DEFAULT '',
+ revision INTEGER NOT NULL DEFAULT 1,
+ updated_at DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assessment_credentials_task ON deep_assessment_credentials(task_id,updated_at);
 
 -- A collection is a named set of existing assets. It does not copy asset rows.
 CREATE TABLE IF NOT EXISTS asset_collections (
@@ -1301,3 +1404,139 @@ CREATE TABLE IF NOT EXISTS plugin_model_usage (
     finished_at DATETIME
 );
 CREATE INDEX IF NOT EXISTS idx_plugin_model_usage_budget ON plugin_model_usage(install_id,day);
+
+-- External ASM resource integrations, task snapshots, localized results, and Agent continuations.
+CREATE TABLE IF NOT EXISTS asm_resources (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    secret_ciphertext TEXT NOT NULL DEFAULT '',
+    auth_type TEXT NOT NULL DEFAULT 'password',
+    verify_tls INTEGER NOT NULL DEFAULT 1,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'unknown',
+    last_error TEXT NOT NULL DEFAULT '',
+    last_test_at DATETIME,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_asm_resources_provider ON asm_resources(provider);
+CREATE INDEX IF NOT EXISTS idx_asm_resources_enabled ON asm_resources(enabled);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_asm_resources_name ON asm_resources(name);
+
+CREATE TABLE IF NOT EXISTS asm_tasks (
+    id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL DEFAULT '',
+    batch_index INTEGER NOT NULL DEFAULT 0,
+    batch_size INTEGER NOT NULL DEFAULT 1,
+    resource_id TEXT NOT NULL,
+    resource_name TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    project_id TEXT NOT NULL DEFAULT '',
+    conversation_id TEXT NOT NULL DEFAULT '',
+    owner_user_id TEXT NOT NULL DEFAULT '',
+    auto_ingest INTEGER NOT NULL DEFAULT 1,
+    ingested_assets INTEGER NOT NULL DEFAULT 0,
+    ingested_vulns INTEGER NOT NULL DEFAULT 0,
+    collection_id TEXT NOT NULL DEFAULT '',
+    creation_source TEXT NOT NULL DEFAULT 'legacy',
+    remote_task_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    target TEXT NOT NULL DEFAULT '',
+    options_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'submitted',
+    progress INTEGER NOT NULL DEFAULT 0,
+    stage TEXT NOT NULL DEFAULT '',
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    last_error TEXT NOT NULL DEFAULT '',
+    last_synced_at DATETIME,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_asm_tasks_remote ON asm_tasks(resource_id, remote_task_id);
+CREATE INDEX IF NOT EXISTS idx_asm_tasks_created_at ON asm_tasks(created_at);
+CREATE INDEX IF NOT EXISTS idx_asm_tasks_batch ON asm_tasks(batch_id, batch_index);
+CREATE INDEX IF NOT EXISTS idx_asm_tasks_provider ON asm_tasks(provider);
+CREATE INDEX IF NOT EXISTS idx_asm_tasks_status ON asm_tasks(status);
+CREATE INDEX IF NOT EXISTS idx_asm_tasks_project ON asm_tasks(project_id, created_at);
+
+CREATE TABLE IF NOT EXISTS asm_agent_continuations (
+    id TEXT PRIMARY KEY,
+    task_ids_json TEXT NOT NULL DEFAULT '[]',
+    conversation_id TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    trigger_source TEXT NOT NULL DEFAULT 'agent_mcp',
+    behavior TEXT NOT NULL DEFAULT 'auto',
+    delivery_mode TEXT NOT NULL DEFAULT 'after_turn',
+    running_prompt TEXT NOT NULL DEFAULT '',
+    idle_prompt TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'waiting',
+    agent_was_running INTEGER NOT NULL DEFAULT 0,
+    agent_started_at DATETIME,
+    consumed_task_ids_json TEXT NOT NULL DEFAULT '[]',
+    consumed_at DATETIME,
+    consumed_tool TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    ready_at DATETIME,
+    completed_at DATETIME,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_asm_agent_continuations_status ON asm_agent_continuations(status, updated_at);
+
+CREATE TABLE IF NOT EXISTS asm_task_results (
+    task_id TEXT NOT NULL,
+    asset_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    updated_at DATETIME NOT NULL,
+    PRIMARY KEY (task_id, asset_type),
+    FOREIGN KEY (task_id) REFERENCES asm_tasks(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS asm_result_items (
+    task_id TEXT NOT NULL,
+    asset_type TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    provider_key TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    search_text TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    updated_at DATETIME NOT NULL,
+    PRIMARY KEY (task_id, asset_type, item_key),
+    FOREIGN KEY (task_id) REFERENCES asm_tasks(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_asm_result_items_page ON asm_result_items(task_id, asset_type, sort_order);
+CREATE INDEX IF NOT EXISTS idx_asm_result_items_provider_key ON asm_result_items(task_id, asset_type, provider_key);
+
+CREATE TABLE IF NOT EXISTS asm_result_sync_states (
+    task_id TEXT NOT NULL,
+    asset_type TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    item_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    started_at DATETIME,
+    synced_at DATETIME,
+    updated_at DATETIME NOT NULL,
+    PRIMARY KEY (task_id, asset_type),
+    FOREIGN KEY (task_id) REFERENCES asm_tasks(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS asm_screenshots (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    file_path TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT '',
+    created_at DATETIME NOT NULL,
+    FOREIGN KEY (task_id) REFERENCES asm_tasks(id) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_asm_screenshots_source ON asm_screenshots(task_id, source_url);
+CREATE INDEX IF NOT EXISTS idx_asm_screenshots_task ON asm_screenshots(task_id);

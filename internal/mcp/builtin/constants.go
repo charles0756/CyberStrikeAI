@@ -17,13 +17,37 @@ const (
 	ToolDeleteAsset       = "delete_asset"
 	ToolCompleteAssetScan = "complete_asset_scan"
 
-	// 项目黑板（事实）工具
+	// 外部 ASM 统一适配工具（ARL / XingRin / ScopeSentry）及资产/漏洞入库联动
+	ToolASMListResources         = "asm_list_resources"
+	ToolASMTestConnection        = "asm_test_connection"
+	ToolASMGetTaskProfile        = "asm_get_task_profile"
+	ToolASMListTaskOptions       = "asm_list_task_options"
+	ToolASMCreateTemplate        = "asm_create_template"
+	ToolASMCreateTask            = "asm_create_task"
+	ToolASMListTasks             = "asm_list_tasks"
+	ToolASMGetTask               = "asm_get_task"
+	ToolASMListAssets            = "asm_list_assets"
+	ToolASMStopTask              = "asm_stop_task"
+	ToolASMManageTask            = "asm_manage_task"
+	ToolASMImportAssets          = "asm_import_assets"
+	ToolASMImportVulnerabilities = "asm_import_vulnerabilities"
+
+	// 项目范围与黑板（事实）工具
+	ToolGetProjectScope      = "get_project_scope"
 	ToolUpsertProjectFact    = "upsert_project_fact"
 	ToolGetProjectFact       = "get_project_fact"
 	ToolListProjectFacts     = "list_project_facts"
 	ToolSearchProjectFacts   = "search_project_facts"
 	ToolDeprecateProjectFact = "deprecate_project_fact"
 	ToolRestoreProjectFact   = "restore_project_fact"
+	ToolProjectCredentials   = "project_credentials"
+
+	// 全局联网搜索
+	ToolWebSearch        = "web_search"
+	ToolWebFetch         = "web_fetch"
+	ToolHTTPRequest      = "http_request"
+	ToolReadHTTPEvidence = "read_http_evidence"
+	ToolBindHTTPEvidence = "bind_http_evidence"
 
 	// 知识库工具
 	ToolListKnowledgeRiskTypes = "list_knowledge_risk_types"
@@ -66,6 +90,12 @@ const (
 	ToolBatchTaskUpdate          = "batch_task_update_task"
 	ToolBatchTaskRemove          = "batch_task_remove_task"
 
+	// 深度测评协同与复盘工具（主对话与 MCP 编排）
+	ToolDeepAssessmentList   = "deep_assessment_list"
+	ToolDeepAssessmentReview = "deep_assessment_review"
+	ToolDeepAssessmentCreate = "deep_assessment_create"
+	ToolDeepAssessmentSteer  = "deep_assessment_steer"
+
 	// C2 工具集（合并同类项，8 个统一工具）
 	ToolC2Listener   = "c2_listener"    // 监听器管理（create/start/stop/list/get/update/delete）
 	ToolC2Session    = "c2_session"     // 会话管理（list/get/set_sleep/kill/delete）
@@ -90,16 +120,36 @@ func IsBuiltinTool(toolName string) bool {
 		ToolUpdateAsset,
 		ToolDeleteAsset,
 		ToolCompleteAssetScan,
+		ToolASMListResources,
+		ToolASMTestConnection,
+		ToolASMGetTaskProfile,
+		ToolASMListTaskOptions,
+		ToolASMCreateTemplate,
+		ToolASMCreateTask,
+		ToolASMListTasks,
+		ToolASMGetTask,
+		ToolASMListAssets,
+		ToolASMStopTask,
+		ToolASMManageTask,
+		ToolASMImportAssets,
+		ToolASMImportVulnerabilities,
+		ToolGetProjectScope,
 		ToolUpsertProjectFact,
 		ToolGetProjectFact,
 		ToolListProjectFacts,
 		ToolSearchProjectFacts,
 		ToolDeprecateProjectFact,
 		ToolRestoreProjectFact,
+		ToolProjectCredentials,
 		ToolListKnowledgeRiskTypes,
 		ToolSearchKnowledgeBase,
 		ToolLookupSecurityTaxonomy,
 		ToolAnalyzeImage,
+		ToolWebSearch,
+		ToolWebFetch,
+		ToolHTTPRequest,
+		ToolReadHTTPEvidence,
+		ToolBindHTTPEvidence,
 		ToolGetToolExecution,
 		ToolWaitToolExecution,
 		ToolCancelToolExecution,
@@ -125,6 +175,10 @@ func IsBuiltinTool(toolName string) bool {
 		ToolBatchTaskAdd,
 		ToolBatchTaskUpdate,
 		ToolBatchTaskRemove,
+		ToolDeepAssessmentList,
+		ToolDeepAssessmentReview,
+		ToolDeepAssessmentCreate,
+		ToolDeepAssessmentSteer,
 		// C2 工具
 		ToolC2Listener,
 		ToolC2Session,
@@ -153,16 +207,36 @@ func GetAllBuiltinTools() []string {
 		ToolUpdateAsset,
 		ToolDeleteAsset,
 		ToolCompleteAssetScan,
+		ToolASMListResources,
+		ToolASMTestConnection,
+		ToolASMGetTaskProfile,
+		ToolASMListTaskOptions,
+		ToolASMCreateTemplate,
+		ToolASMCreateTask,
+		ToolASMListTasks,
+		ToolASMGetTask,
+		ToolASMListAssets,
+		ToolASMStopTask,
+		ToolASMManageTask,
+		ToolASMImportAssets,
+		ToolASMImportVulnerabilities,
+		ToolGetProjectScope,
 		ToolUpsertProjectFact,
 		ToolGetProjectFact,
 		ToolListProjectFacts,
 		ToolSearchProjectFacts,
 		ToolDeprecateProjectFact,
 		ToolRestoreProjectFact,
+		ToolProjectCredentials,
 		ToolListKnowledgeRiskTypes,
 		ToolSearchKnowledgeBase,
 		ToolLookupSecurityTaxonomy,
 		ToolAnalyzeImage,
+		ToolWebSearch,
+		ToolWebFetch,
+		ToolHTTPRequest,
+		ToolReadHTTPEvidence,
+		ToolBindHTTPEvidence,
 		ToolGetToolExecution,
 		ToolWaitToolExecution,
 		ToolCancelToolExecution,
@@ -188,6 +262,10 @@ func GetAllBuiltinTools() []string {
 		ToolBatchTaskAdd,
 		ToolBatchTaskUpdate,
 		ToolBatchTaskRemove,
+		ToolDeepAssessmentList,
+		ToolDeepAssessmentReview,
+		ToolDeepAssessmentCreate,
+		ToolDeepAssessmentSteer,
 		// C2 工具
 		ToolC2Listener,
 		ToolC2Session,

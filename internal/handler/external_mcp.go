@@ -8,6 +8,7 @@ import (
 
 	"cyberstrike-ai/internal/audit"
 	"cyberstrike-ai/internal/config"
+	"cyberstrike-ai/internal/database"
 	"cyberstrike-ai/internal/mcp"
 	"cyberstrike-ai/internal/security"
 
@@ -23,6 +24,7 @@ type ExternalMCPHandler struct {
 	configPath string
 	logger     *zap.Logger
 	audit      *audit.Service
+	db         *database.DB
 	mu         sync.RWMutex
 }
 
@@ -469,6 +471,9 @@ func updateExternalMCPConfig(doc *yaml.Node, cfg config.ExternalMCPConfig) {
 		}
 		if serverCfg.KeepAlive > 0 {
 			setIntInMap(serverNode, "keep_alive", serverCfg.KeepAlive)
+		}
+		if serverCfg.Protocol != "" {
+			setStringInMap(serverNode, "protocol", serverCfg.Protocol)
 		}
 
 		setBoolInMap(serverNode, "external_mcp_enable", serverCfg.ExternalMCPEnable)

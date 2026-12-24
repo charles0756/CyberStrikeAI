@@ -1,10 +1,13 @@
 package handler
 
 import (
+	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	"cyberstrike-ai/internal/update"
 
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 )
 
 // writeFakeBinary puts an executable-shaped file where update.StampBinary looks, so the
@@ -48,6 +52,7 @@ func newUpdateRouterWithSource(root string, restart func(),
 	router.POST("/api/system/update/apply", h.Apply)
 	router.POST("/api/system/update/restart", h.Restart)
 	router.POST("/api/system/update/rollback", h.Rollback)
+	router.POST("/api/system/update/rollback/job", h.StartRollback)
 	router.POST("/api/system/update/adopt", h.Adopt)
 	router.POST("/api/system/update/source", h.SaveSource)
 	return router, h
@@ -191,6 +196,116 @@ func TestUpdateRollbackWithoutARecordedUpdateIsAConflict(t *testing.T) {
 	if body["reason"] != "no_state" {
 		t.Errorf("reason = %v, want no_state so the page can say there is nothing to undo", body["reason"])
 	}
+}
+
+func TestUpdateConfirmedRollbackRestoresPreviousInstall(t *testing.T) {
+	upstream, install := t.TempDir(), t.TempDir()
+	run := func(dir, name string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(name, args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s %v: %v\n%s", name, args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	write := func(root, rel, value string) {
+		t.Helper()
+		path := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(value), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(upstream, "git", "init", "-q", "-b", "main")
+	run(upstream, "git", "config", "user.name", "Test")
+	run(upstream, "git", "config", "user.email", "test@example.com")
+	write(upstream, "go.mod", "module fixture\n\ngo 1.22\n")
+	commit := func(version string) {
+		write(upstream, "cmd/server/main.go", "package main\nfunc main() { println(\""+version+"\") }\n")
+		run(upstream, "git", "add", ".")
+		run(upstream, "git", "commit", "-qm", version)
+	}
+	commit("first")
+	run(install, "git", "clone", "-q", upstream, ".")
+	previous := run(install, "git", "rev-parse", "HEAD")
+	bin := filepath.Join(install, update.Binary)
+	run(install, "go", "build", "-o", bin, "./cmd/server")
+	binaryHash := func() [sha256.Size]byte {
+		t.Helper()
+		data, err := os.ReadFile(bin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sha256.Sum256(data)
+	}
+	before := binaryHash()
+	commit("second")
+	commit("third")
+	opts := update.Options{Root: install, Repo: upstream}
+	if _, err := update.Apply(context.Background(), opts, nil); err != nil {
+		t.Fatal(err)
+	}
+	after := binaryHash()
+	if after == before {
+		t.Fatal("update did not replace the binary")
+	}
+	write(install, "data/session.txt", "written after the update")
+	write(install, "config.yaml", "custom: true\n")
+	restarted := make(chan struct{}, 1)
+	router, h := newUpdateRouter(install, func() { restarted <- struct{}{} })
+	submit := func(target string) *updateJob {
+		t.Helper()
+		w := doUpdate(router, http.MethodPost, "/api/system/update/rollback/job", `{"targetCommit":"`+target+`","restart":true}`)
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("rollback: %d %s", w.Code, w.Body)
+		}
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+			if job := h.latest(); job.Kind == "rollback" && job.State != "running" {
+				return job
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("rollback job did not finish")
+		return nil
+	}
+	stale := submit(run(install, "git", "rev-parse", "HEAD~1"))
+	if stale.Failure == nil || stale.Failure.Reason != "rollback_target_changed" || binaryHash() != after {
+		t.Fatalf("stale confirmation: %+v", stale)
+	}
+	job := submit(previous)
+	if job.State != "succeeded" || !job.Restart || binaryHash() != before || run(install, "git", "rev-parse", "HEAD") != previous {
+		t.Fatalf("confirmed rollback: %+v", job)
+	}
+	select {
+	case <-restarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("restored binary was not scheduled for activation")
+	}
+	for rel, want := range map[string]string{"data/session.txt": "written after the update", "config.yaml": "custom: true\n"} {
+		if got, err := os.ReadFile(filepath.Join(install, rel)); err != nil || string(got) != want {
+			t.Fatalf("rollback changed %s: %q, %v", rel, got, err)
+		}
+	}
+}
+
+func TestUpdateConcurrentRollbackFollowsActiveJob(t *testing.T) {
+	router, h := newUpdateRouter(t.TempDir(), nil)
+	job := &updateJob{ID: "existing", Kind: "apply", State: "running"}
+	h.active = job.ID
+	h.jobs[job.ID] = job
+	h.order = []string{job.ID}
+	response := doUpdate(router, http.MethodPost, "/api/system/update/rollback/job", `{"targetCommit":"`+strings.Repeat("a", 40)+`"}`)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), job.ID) {
+		t.Fatalf("concurrent rollback: %d %s", response.Code, response.Body)
+	}
+	if !h.mu.TryLock() {
+		t.Fatal("concurrent request left the job mutex locked")
+	}
+	h.mu.Unlock()
 }
 
 func TestUpdateSourceSaveValidatesBeforeWriting(t *testing.T) {
@@ -460,5 +575,93 @@ func TestUpdateContainerModeRefusesInPlaceMutations(t *testing.T) {
 		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), update.ContainerModeReason) {
 			t.Fatalf("POST /api/system/update/%s status = %d body = %s, want 409 container_mode", endpoint, w.Code, w.Body)
 		}
+	}
+}
+
+func TestUpdateSourcePersistsAndRedactsProxyAndAcceptsSCPSSH(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("version: \"v1.8.5\"\nserver:\n  port: 8080\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgHandler := &ConfigHandler{
+		configPath: cfgPath,
+		config:     &config.Config{},
+		logger:     zap.NewNop(),
+	}
+	router, h := newUpdateRouter(dir, nil)
+	h.WithUpdateConfig(cfgHandler.GetUpdateConfig, cfgHandler.SetUpdateConfig)
+	router.GET("/api/system/update/branches", h.Branches)
+
+	// Reject malformed proxy URLs and unsupported channel values.
+	bad := doUpdate(router, http.MethodPost, "/api/system/update/source", `{"repo":"","branch":"","proxy":"file:///etc/passwd"}`)
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid proxy, got %d %s", bad.Code, bad.Body)
+	}
+	badChannel := doUpdate(router, http.MethodPost, "/api/system/update/source", `{"repo":"","channel":"nightly"}`)
+	if badChannel.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid channel, got %d %s", badChannel.Code, badChannel.Body)
+	}
+	badBranchPreview := doUpdate(router, http.MethodGet, "/api/system/update/branches?proxy=ftp://127.0.0.1:21", "")
+	if badBranchPreview.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid preview proxy, got %d %s", badBranchPreview.Code, badBranchPreview.Body)
+	}
+
+	// Default channel before configuration is "stable".
+	initialStatus := doUpdate(router, http.MethodGet, "/api/system/update", "")
+	if initialStatus.Code != http.StatusOK || !strings.Contains(initialStatus.Body.String(), `"channel":"stable"`) {
+		t.Fatalf("default update channel must be stable, got: %s", initialStatus.Body)
+	}
+
+	// Save SCP-style SSH repository + beta channel + branch + authenticated proxy.
+	w := doUpdate(router, http.MethodPost, "/api/system/update/source",
+		`{"repo":"git@github.com:Sycun/CyberStrikeAI.git","channel":"beta","branch":"main","proxy":"http://alice:s3cr3t@192.168.1.2:7890"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("SaveSource status = %d body = %s", w.Code, w.Body)
+	}
+	if strings.Contains(w.Body.String(), "s3cr3t") || !strings.Contains(w.Body.String(), `"http://********@192.168.1.2:7890"`) ||
+		!strings.Contains(w.Body.String(), `"channel":"beta"`) {
+		t.Fatalf("SaveSource response must expose channel=beta and redact proxy credentials: %s", w.Body)
+	}
+
+	statusResp := doUpdate(router, http.MethodGet, "/api/system/update", "")
+	if statusResp.Code != http.StatusOK || strings.Contains(statusResp.Body.String(), "s3cr3t") ||
+		!strings.Contains(statusResp.Body.String(), `"http://********@192.168.1.2:7890"`) {
+		t.Fatalf("GET /api/system/update must expose redacted proxy only: %s", statusResp.Body)
+	}
+
+	loaded, err := config.LoadUpdateConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Repo != "git@github.com:Sycun/CyberStrikeAI.git" || loaded.Branch != "main" || loaded.Proxy != "http://alice:s3cr3t@192.168.1.2:7890" {
+		t.Fatalf("persisted config = %+v, want raw proxy stored on disk", loaded)
+	}
+
+	// Echoing the redacted proxy back when editing branch must preserve stored credentials.
+	w2 := doUpdate(router, http.MethodPost, "/api/system/update/source",
+		`{"repo":"git@github.com:Sycun/CyberStrikeAI.git","branch":"release","proxy":"http://********@192.168.1.2:7890"}`)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("SaveSource with echoed masked proxy failed: %d %s", w2.Code, w2.Body)
+	}
+	loaded, err = config.LoadUpdateConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Branch != "release" || loaded.Proxy != "http://alice:s3cr3t@192.168.1.2:7890" {
+		t.Fatalf("masked proxy round-trip lost credentials: %+v", loaded)
+	}
+
+	// Clearing back to default stable removes the update section cleanly.
+	w3 := doUpdate(router, http.MethodPost, "/api/system/update/source", `{"repo":"","channel":"stable","branch":"","proxy":""}`)
+	if w3.Code != http.StatusOK {
+		t.Fatalf("clearing update source failed: %d %s", w3.Code, w3.Body)
+	}
+	rawYAML, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawYAML), "update:") || strings.Contains(string(rawYAML), "s3cr3t") {
+		t.Fatalf("clearing all fields should remove update section from YAML:\n%s", rawYAML)
 	}
 }

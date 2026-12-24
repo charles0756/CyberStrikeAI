@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026-12-21 · v1.8.6 多编排配置、Pi 1.10 与容灾切换、全站多语言闭环、深度测评防死锁及双通道更新
+
+- **多编排配置（Orchestrator Profiles）、子代理白名单分组与智能体管理修复（#25, #27）**：主代理支持定义多套可选 `kind: orchestrator` 编排配置，可声明 `mode`（`deep` / `plan_execute` / `supervisor`）、`subagents` 子代理白名单与各模式 `default`（固定 `orchestrator*.md` 保持向后兼容默认行为）；白名单在运行时强制生效，打通对话（`agentProfile`）、项目默认（`default_agent_profile`）、批量队列、工作流节点与 `GET /api/multi-agent/profiles`；修复智能体管理页编辑已有 Markdown 文件（`PUT` 原文件名保留元数据）、`plan_execute`/`supervisor` 类型保存，并隔离单个解析失败或重复定义文件不再导致全局多代理不可用（Thanks @keithdrone for #27）。
+- **Pi SDK `1.10.0` 升级、原生推理参数治理与全链路备用模型容灾切换**：升级 `@earendil-works/pi-ai` 与 `pi-coding-agent` 至 `1.10.0`，将推理控制统一迁移至 Pi 原生 `thinkingFormat` / `thinkingLevelMap`（解决 OpenRouter 推理参数互斥冲突，保留拒答/错误回执并收紧模型探针）；打通覆盖额度/余额耗尽（含 `402` / OpenRouter / 百炼 / OneAPI 标记）、`401/403/404`、内容过滤与 HTTP-200 纯文本安全拒答的黏性备用模型故障切换，支持同模型多 Key 通道、多轮工具/压缩/收尾续跑及设置页可视化容灾链编排。
+- **深度测评活跃看门狗、串行依赖防死锁（`rebind`）与探索图/导出增强（#22, #23）**：以基于活跃度续期的空闲/上限看门狗与原生分段只读收尾替代规划、复核、目标拆解与案件归并的固定 5 分钟硬截断，支持 700+ 步长任务意图优先队列与覆盖率账本分页；新增 `Proposal.Rebind` 原地重绑受阻前置、统一停滞诊断 `StallDiagnostic` 与「一键解除阻塞并继续」（覆盖 Web 工作台、HTTP 控制与 `deep_assessment_steer` `resolve_deadlock`）；支持任务级输出语言 `language`（`zh-CN` / `en-US` / `ru-RU` / `ar-SA`），修复探索图视图切换及浏览器页面翻译下的 DOM 崩溃，并为关系图、主链路、执行记录、攻击面图谱与项目画布统一提供主题自适应独立 SVG 与 2x PNG 导出。
+- **全站四语种国际化闭环与桌面工作台交互打磨（#19, #21, #24）**：完成 ASM 扫描、C2、WebShell、深度测评各标签页、项目凭据库、批量任务、工作流、信息收集、资产库以及测评报告模板/活动动态/拦截规则/审计消息的四语种动态本地化（`zh-CN` / `en-US` / `ru-RU` / `ar-SA` 共 8180 词条键与占位符严格对齐），首屏主题与语言初始化容错 `localStorage` 受限环境；修复 C2 会话控制台与 WebShell Semi `Tabs.TabPane` 渲染，补齐 C2 终端历史快捷键/清屏/退出会话及 WebShell 历史命令重跑；启用漏洞与深度测评表格 `table-layout: fixed` 保障超长标题下严重度徽标可见，整合桌面侧栏底部操作区、草稿态新会话、活跃项目分组与全局细胶囊滚动条（Thanks @Whbgz for #19）。
+- **一键更新 Stable/Beta 双通道与代理韧性、视觉通道复用及 Keenable 搜索来源（#14）**：一键更新新增 `stable`（追踪语义化版本 Tag，支持确认式跨通道降级回退并保留用户数据）与 `beta` 双通道、`update.proxy` 独立更新代理、SCP 风格 SSH 地址解析及 TLS HTTP/1.1 重试诊断；视觉工具 `analyze_image` 支持直接复用任意已配置 AI 通道并执行真实图片输入探针校验；全局联网搜索 `web_search.provider` 新增可选 `keenable` 来源（支持 API Key 与免 Key 公共端点，Thanks @KGKallasmaa for #14）。
+- **项目范围透出、资产同步隔离与跨平台/依赖安全加固（#16, #17, #20）**：将运维配置的项目 `scope_json` 置于非受信 `CSAI_DATA` 包络之外，新增只读 `get_project_scope` 工具并在保存项目与创建会话时自动物化目标；隔离单项目资产同步批次、保留手动解绑/合并/修正状态并防止已删资产回填；修复 `surfaceingest` 非法 UTF-8 引发的越界 panic 及项目删除清理清单的跨平台路径预校验与 Windows SQLite `file:` URI 兼容；升级 Go 基线至 `1.26.12`、`golang.org/x/*` 及 Pi 运行时传递依赖覆盖（`minimatch` `11.0.19`、`semver` `7.8.6`），保持 `govulncheck` 与 `npm audit` 零高危/可达漏洞。
+
+## 2026-12-11 · v1.8.5 全局安全治理、加密备份与证据闭环、联网研究、项目凭据库及 Pi 1.8.0 升级
+
+- **Pi SDK `1.8.0` 与 MCP Go SDK `v1.9.0` 升级及流式韧性修复**：升级 Pi SDK 至 `1.8.0`、MCP Go SDK 至 `v1.9.0`（支持每外部 MCP 服务器可选 `protocol` 协议版本开关，默认 `2025-11-25` 兼容旧版服务），补全 Pi 原生工具桥接（`createReadTool`/`Write`/`Edit`/`Ls`/`Find`/`Grep`/`Bash` 委托宿主权限与沙箱）、子代理 `appendUsage` 原生用量归集、流式文本缺失 finish reason 时的显式 `DONE` 兼容、关停时截断 JSONL 诊断与 `.builds` 构建缓存自动淘汰。
+- **统一 HTTP / LLM 证据库、来源元数据与插件入库闭环**：新增 `internal/evidence`（AES-256-GCM 静态加密 + SHA-256 校验 + 认证头脱敏 + 漏洞绑定 + 重发器 + 报告导出），统一覆盖 `http_request`、`http-framework-test`、`web_fetch` 及模型诊断；新增 `provenance` 来源元数据（区分直连抓包、工具输出解析、外部导入与截断/脱敏状态）与 `POST /api/evidence/import` 统一入库接口，浏览器扩展与 Burp Suite 插件可直接将捕获流量写入同一证据账本。
+- **全入口统一目标范围门禁与 Go 宿主运行时节奏限速**：新增 `internal/project.TargetScopeGuard`（默认强制拦截 `exclude`/`deny` 黑名单，项目设置页可选开启 `strict_targets` 白名单严格模式），全入口覆盖普通对话、Pi 多代理、深度测评、工作流、批量任务、机器人、内置/外部 MCP、Pi 本机 `execute` 与手动重发器；新增跨会话共享的 `NoiseGovernor`（每主机令牌桶 RPS、并发上限与 `429`/`503` `Retry-After` 冷却退避），使 `quiet/balanced/aggressive` 在 Go 宿主 HTTP 请求上真正生效。
+- **加密实例备份恢复与 `data/secret.key` 隔离**：新增停机一致快照备份与离线恢复（`-restore-backup`），强制采用独立口令加密（`Argon2id` + 分块流式 `AES-256-GCM`，输出 `.csai-backup`）；导出时绝不打包明文 `data/secret.key`，仅记录 SHA-256 指纹并在恢复时保留宿主机现有 `secret.key` 并校验一致性。
+- **全局项目加密凭据库、外部 MCP 信任基线、能力巡检与统一复盘**：将加密测试凭据从深度测评扩展为全项目共享服务（`/api/projects/:id/credentials` + `project_credentials` 工具 + 项目设置页 UI，支持用途白名单、有效期、目标范围强匹配与一键撤销）；新增外部 MCP 工具描述与 Schema 规范化 SHA-256 信任基线与漂移检测（`/api/external-mcp/:name/trust` 与 `approve`）；新增跨入口能力与边界健康巡检（`GET /api/config/operations/health` 与设置页展示）以及单会话统一复盘时间线（`GET /api/evidence/review`，聚合工具执行、HITL 审批、HTTP 证据与漏洞发现）。
+- **可选任务容器、审批脚本快照与全局联网研究**：新增基于非 root 只读 Docker 容器的可选任务沙箱（失败即停不静默回退宿主，并明确 Go 宿主内置网络工具与外部 MCP 的隔离边界）、HITL 审批入口脚本快照执行绑定、全局联网搜索（`web_search`）与公开网页读取（`web_fetch`），以及项目数据/工作区永久删除；`artex.yaml` 目录插件同步切换至社区维护线 `BaaRai/ARTEX`（`ghcr.io/baarai/artex:0.7.1`）。
+- **依赖安全、HTTPS 与稳定性加固**：清零 `govulncheck` 可达漏洞（升级 `x/net`、`x/image`、`x/text`、`gorilla/websocket`、`dompurify`，Go 基线升至 `1.26`）；修复同端口 HTTP→HTTPS 复用下的 Go 1.26 HTTP/2 状态、请求头超时、跨页看板统计、模型测试错误透出、原地升级旧前端资源离线清理、预 TLS 握手 `ECONNRESET` IPv4 回退与 CI 质量门禁（`ci-quality.yml`）。
+
+## 2026-12-05 · v1.8.4 外部攻击面测绘（ASM）全链路融合、深度测评规划账本升级与一键版本回滚
+
+- **外部攻击面测绘（ASM）全平台融合与 Semi Design 工作台**：统一纳管 `ARL 2.6.3`（灯塔）、`XingRin v1.5.8`（星环）与 `ScopeSentry v1.9.3` 测绘平台，支持加密凭据托管、连接测试、四级内置预设策略一键校准、ScopeSentry 模板校验令牌与受控引擎参数编排，并在 `资产管理` 下提供与全站视觉一致的 `ASM 扫描` 工作台与系统设置快捷配置入口。
+- **零孤岛全局数据流转与闭环复测**：ASM 扫描任务完成后自动将全量站点/IP/服务/漏洞快照与鉴权页面截图拉回本地 SQLite，并默认自动汇入统一 `assets` 表与 `vulnerabilities` 表（支持展开 `provider_detail` 请求/响应包证据、确定性指纹幂等去重、自动创建或复用项目资产集合），实时驱动全局漏洞看板统计、资产扫描覆盖率、资产风险等级与机器人新漏洞告警；打通「资产库勾选推送至 ASM 扫描 → 深度测评 / 漏洞一键复测」双向链路及统一可读来源标签。
+- **Pi Agent 运行时原生续跑与 13 项内置 ASM MCP 工具**：面向 Pi Runtime 实现无外部框架耦合的会话串行续跑队列（`after_turn` 毫秒级唤醒）与活跃会话安全点立即注入（`next_checkpoint` -> `Steer`），保留完整 HITL 人工审批拦截与前端对话实时流广播；新增 13 项细粒度 RBAC 鉴权的 `asm_*` 内置 MCP 工具并联动侦察/情报角色提示词。
+- **深度测评规划账本、AI 案件归并、热调参与范围护栏**：升级深度测评规划账本（Planner Ledger）、任务级测试凭据安全托管、AI 漏洞案件自动归并（Case Consolidation）、运行时热调参抽屉、模型故障自动切换及严格目标范围护栏。
+- **插件能力平台扩展与一键版本回滚**：能力中心内置 `Full-Chain-Sentinel` 目录插件（支持一键安装/进入并复用宿主 LLM 通道）并优化安装计划审查抽屉交互；「系统设置 · 更新状态」支持一键回滚至上一已安装版本，同时恢复 AI 工作流草稿生成、队列定时编辑与会话侧栏 Markdown 导出。
+
 ## 2026-12-02 · v1.8.3 容器化部署、Pi 1.7 运行时升级、插件平台与图谱/验收增强
 
 - **Docker / Docker Compose 双档位容器部署与 GHCR 多架构发布**：新增多阶段 `Dockerfile`（默认 `slim` 轻量版与 `--target kali` 全量安全工具增强版）、`docker-compose.yml`、`.env.example` 与容器启动/健康检查脚本，支持 `linux/amd64` 与 `linux/arm64` 自动构建推送 GHCR；通过配置目录挂载与符号链接规避单文件 bind-mount 原子写 `EBUSY`，镜像升级时自动同步 `config.yaml` 版本号；新增 `CYBERSTRIKE_CONTAINER` 容器模式识别与 `CYBERSTRIKE_HTTP` 环境变量开关，拦截容器内源码重编译并在「更新状态」页给出镜像升级指引。

@@ -19,7 +19,7 @@ export const UI_PERMISSIONS = [
     'assessments:write', 'project:write', 'vulnerability:write'
 ];
 
-const translations = new Map(['zh-CN', 'en-US'].map(lang => [
+const translations = new Map(['zh-CN', 'en-US', 'ru-RU', 'ar-SA'].map(lang => [
     lang, JSON.parse(readFileSync(new URL(`../../static/i18n/${lang}.json`, import.meta.url), 'utf8'))
 ]));
 // Use the real dictionaries, not stubbed translations that hide localization changes.
@@ -57,6 +57,7 @@ export const ASSESSMENT = {
     rounds: 0, steps: [], created_at: STAMP, updated_at: STAMP
 };
 export const EMPTY_COVERAGE = { records: [], gaps: [], counts: {}, goals: [], constraints: [] };
+export const EMPTY_LEDGER = { capability_policy: 'shadow', hypotheses: [], capabilities: [], discovery_artifacts: [] };
 export const CONVERSATION = {
     id: 'fixture-conversation', title: '示例会话', createdAt: STAMP, updatedAt: STAMP,
     messages: [
@@ -70,9 +71,15 @@ const STREAM_ID = 'fixture-stream-conversation';
 export function conversationListFixture(items, url) {
     const search = url.searchParams.get('search') || '';
     const project = url.searchParams.get('project_id') || '';
+    const archivedParam = (url.searchParams.get('archived') || '').toLowerCase();
     const offset = Number(url.searchParams.get('offset') || 0);
     const limit = Number(url.searchParams.get('limit') || 50);
-    const matching = items.filter(item => item.title.includes(search));
+    const matching = items.filter(item => {
+        if (!item.title.includes(search)) return false;
+        if (archivedParam === 'all') return true;
+        if (archivedParam === 'true' || archivedParam === '1' || archivedParam === 'archived') return Boolean(item.archived);
+        return !item.archived;
+    });
     const filtered = matching.filter(item => !project || (item.projectId || '__none__') === project);
     const response = { conversations: filtered.slice(offset, offset + limit), total: filtered.length };
     if (url.searchParams.get('group_by_project') === '1') {
@@ -116,6 +123,7 @@ function makeReads(session) {
         '/api/monitor': { ...monitor, executions: [], total: 0, page: 1, retentionDays: 30 },
         '/api/monitor/calls-timeline': { points: [], summary: { totalCalls: 10, peak: 0 } },
         '/api/usage/tokens': { summary: { totalTokens: 1200, calls: 4, promptTokens: 800, completionTokens: 400 }, daily: [], records: [] },
+        '/api/evidence': { items: [], total: 0 },
         '/api/knowledge/stats': { total_items: 0, categories: {} },
         '/api/knowledge/items': { items: [], total: 0 },
         '/api/knowledge/categories': { categories: [] },
@@ -124,6 +132,7 @@ function makeReads(session) {
         '/api/skills/stats': { total_skills: 0, total_calls: 0, total_success: 0, stats: [] },
         '/api/skills': { skills: [], total: 0 },
         '/api/roles': { roles: [{ name: '示例只读角色', description: '匿名角色', tools: [], enabled: true }] },
+        '/api/multi-agent/profiles': { profiles: [] },
         '/api/multi-agent/markdown-agents': { agents: [] },
         '/api/hitl/pending': { items: [], total: 0, page: 1, pageSize: 20 },
         '/api/external-mcp/stats': { total: 0, enabled: 0, connected: 0, disabled: 0 },
@@ -145,12 +154,15 @@ function makeReads(session) {
         [`/api/projects/${PROJECT.id}`]: PROJECT,
         [`/api/projects/${PROJECT.id}/stats`]: { fact_count: 1, vuln_count: 3, conversation_count: 1, sparse_fact_count: 0 },
         [`/api/projects/${PROJECT.id}/facts`]: url => url.searchParams.has('fact_key') ? FACT : [FACT],
+        [`/api/projects/${PROJECT.id}/credentials`]: { credentials: [] },
         '/api/conversations': url => conversationListFixture([CONVERSATION], url),
         [`/api/conversations/${CONVERSATION.id}`]: CONVERSATION,
         [`/api/conversations/${CONVERSATION.id}/plan-tasks`]: { tasks: [], total: 0, completed: 0, running: false },
         '/api/deep-assessments': { tasks: [ASSESSMENT], has_more: false },
         [`/api/deep-assessments/${ASSESSMENT.id}`]: { task: ASSESSMENT, intent_counts: {}, step_total: 0 },
         [`/api/deep-assessments/${ASSESSMENT.id}/coverage`]: EMPTY_COVERAGE,
+        [`/api/deep-assessments/${ASSESSMENT.id}/ledger`]: EMPTY_LEDGER,
+        [`/api/deep-assessments/${ASSESSMENT.id}/credentials`]: { credentials: [] },
         [`/api/deep-assessments/${ASSESSMENT.id}/surface-items`]: { items: [], has_more: false },
         '/api/deep-assessments/options': { models: [], roles: [], projects: [PROJECT] },
         '/api/plugins/catalog': { items: [], hidden_builtins: 0 },
@@ -159,6 +171,9 @@ function makeReads(session) {
         '/api/assets': { assets: [], total: 0, page: 1, page_size: 20 },
         '/api/assets/stats': { total: 0, ips: 0, domains: 0, ports: 0, recent: 0, protocols: [], coverage: { scanned: 0, scanned_30d: 0, never_scanned: 0, stale: 0 }, observation: { total: 0, observed: 0, rate: 0 } },
         '/api/assets/collections': { collections: [] },
+        '/api/asm/resources': { resources: [], providers: [] },
+        '/api/asm/tasks': { tasks: [], total: 0, page: 1, page_size: 20 },
+        '/api/asm/agent-continuations': { items: [], total: 0, page: 1, page_size: 20, status_counts: {} },
         '/api/workflows': { workflows: [] },
         '/api/workflows/runs/pending': { runs: [] },
         '/api/rbac/metadata': { permissions: Object.fromEntries(UI_PERMISSIONS.map(key => [key, key])) },
@@ -269,12 +284,12 @@ class MockApi {
             entry.status = response.status ?? 200;
             return;
         }
-        const language = /^\/static\/i18n\/(zh-CN|en-US)\.json$/.exec(url.pathname)?.[1];
-        if (method === 'GET' && language) return route.fulfill({ json: translations.get(language) });
+        const language = /^\/static\/i18n\/([a-z]{2}-[A-Z]{2})\.json$/.exec(url.pathname)?.[1];
+        if (method === 'GET' && translations.has(language)) return route.fulfill({ json: translations.get(language) });
         // Only local Vite modules/documents and static visual assets may reach the dev server.
         // fetch/XHR outside the explicitly mocked endpoints is never passed through.
         const staticPath = url.pathname.startsWith('/static/app/')
-            || /^\/static\/(logo\.png|favicon\.ico|site\.webmanifest)$/.test(url.pathname);
+            || /^\/static\/(logo\.png|favicon\.ico|site\.webmanifest|images\/asm\/(arl|xingrin|scopesentry)\.png)$/.test(url.pathname);
         const assetType = ['document', 'script', 'stylesheet', 'image', 'font', 'manifest', 'other'].includes(request.resourceType());
         if (method === 'GET' && staticPath && assetType) return route.continue();
         this.unexpected.push(`Blocked non-fixture request: ${method} ${url.href}`);

@@ -7,6 +7,19 @@ import { api, errorMessage, postStream } from '../../lib/http';
 import { toastSuccess, toastWarning } from '../../components/ui';
 import { PLAN_TOOL_NAMES, applyStreamEvent, createLiveState } from './stream';
 
+function isRunPersistedInPayload(live, payload) {
+    if (!payload) return false;
+    if (!live.error && !live.notice) return true;
+    if (!live.messageId) return false;
+    const messages = Array.isArray(payload.messages) ? payload.messages : [];
+    const match = messages.find(item => item && item.id === live.messageId);
+    if (!match) return false;
+    if (String(match.content || '').trim()) return true;
+    return Array.isArray(match.processDetails) && match.processDetails.some(detail =>
+        detail && (detail.eventType === 'error' || detail.eventType === 'cancelled' || detail.eventType === 'timeout')
+    );
+}
+
 export function useAgentRun({
     conversationRef,
     bindConversation,
@@ -56,6 +69,7 @@ export function useAgentRun({
         clearTaskSyncTimer();
         if (run.live.status === 'streaming') {
             run.live.status = run.live.error ? 'error' : 'done';
+            run.live.statusText = '';
             run.live.endedAt = Date.now();
         }
         flushLive(true);
@@ -63,23 +77,26 @@ export function useAgentRun({
         setSending(false);
         setLastEvents(run.live.events.slice(-80));
         const activeId = run.live.conversationId || conversationRef.current;
-        if (!activeId) {
+        const hasUnpersistedFailure = Boolean((run.live.error || run.live.notice) && !run.live.userMessageId && !run.live.messageId);
+        if (!activeId || hasUnpersistedFailure) {
             runRef.current = null;
             liveRef.current = null;
-            setLive(null);
+            if (!run.live.error && !run.live.notice) {
+                setLive(null);
+            }
             return;
         }
-        Promise.resolve(requestDetailReload?.(activeId, { silent: true })).then(payload => {
+        Promise.resolve(requestDetailReload?.(activeId, { silent: true, force: true })).then(payload => {
             if (runRef.current !== run) return;
-            if (payload) {
-                runRef.current = null;
-                liveRef.current = null;
+            runRef.current = null;
+            liveRef.current = null;
+            if (isRunPersistedInPayload(run.live, payload)) {
                 setLive(null);
             }
         });
     }, [clearTaskSyncTimer, conversationRef, flushLive, onSettled, requestDetailReload]);
 
-    const send = useCallback(({ message, attachments, mode, projectId, role, aiChannelId, reasoning, hitl, requireHumanApproval }) => {
+    const send = useCallback(({ message, attachments, mode, agentProfile, projectId, role, aiChannelId, reasoning, hitl, requireHumanApproval }) => {
         clearTaskSyncTimer();
         const run = {
             live: createLiveState({ conversationId: conversationRef.current }),
@@ -108,7 +125,11 @@ export function useAgentRun({
         };
         if (!conversationRef.current && projectId) body.projectId = projectId;
         if (role) body.role = role;
-        if (streaming) body.orchestration = mode;
+        if (streaming) {
+            body.orchestration = mode;
+            // 空字符串表示使用项目默认或该模式的默认编排器；未提供时沿用对话已保存的选择。
+            if (typeof agentProfile === 'string') body.agentProfile = agentProfile;
+        }
         if (Array.isArray(attachments) && attachments.length) {
             body.attachments = attachments.map(item => ({
                 fileName: item.fileName,
@@ -141,6 +162,7 @@ export function useAgentRun({
             onError(error) {
                 if (run.markedFinished || runRef.current !== run) return;
                 run.live.status = 'error';
+                run.live.statusText = '';
                 run.live.error = errorMessage(error, t('chat.streamFailed', null, '流式连接失败'));
                 run.live.endedAt = Date.now();
                 finishRun(run);
@@ -148,6 +170,7 @@ export function useAgentRun({
             onClose() {
                 if (run.markedFinished || runRef.current !== run) return;
                 run.live.status = 'disconnected';
+                run.live.statusText = '';
                 run.live.endedAt = Date.now();
                 if (!run.stopRequested) {
                     run.live.notice = t('chat.streamEndedWithoutDone', null,

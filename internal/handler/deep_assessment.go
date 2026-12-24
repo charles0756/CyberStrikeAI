@@ -154,19 +154,26 @@ func (h *AgentHandler) DeepAssessmentOptions(c *gin.Context) {
 
 func (h *AgentHandler) CreateDeepAssessment(c *gin.Context) {
 	var req struct {
-		Name         string `json:"name"`
-		Objective    string `json:"objective"`
-		Scope        string `json:"scope"`
-		Criteria     string `json:"criteria"`
-		ProjectID    string `json:"project_id"`
-		CollectionID string `json:"collection_id"`
-		Role         string `json:"role"`
-		Model        string `json:"model"`
-		HITLPolicy     string `json:"hitl_policy"`
-		NoiseProfile   string `json:"noise_profile"`
-		DecomposeGoals *bool  `json:"decompose_goals"`
-		Concurrency    int    `json:"concurrency"`
-		AutoResume     *bool  `json:"auto_resume"`
+		Name               string              `json:"name"`
+		Objective          string              `json:"objective"`
+		Scope              string              `json:"scope"`
+		Criteria           string              `json:"criteria"`
+		ProjectID          string              `json:"project_id"`
+		CollectionID       string              `json:"collection_id"`
+		Role               string              `json:"role"`
+		Model              string              `json:"model"`
+		Language           string              `json:"language"`
+		FallbackModels     []string            `json:"fallback_models"`
+		HITLPolicy         string              `json:"hitl_policy"`
+		NoiseProfile       string              `json:"noise_profile"`
+		CapabilityPolicy   string              `json:"capability_policy"`
+		NoYieldMinutes     int                 `json:"no_yield_minutes"`
+		NoYieldMinSeverity string              `json:"no_yield_min_severity"`
+		ProxyMode          string              `json:"proxy_mode"`
+		ProxyPolicy        *config.ProxyConfig `json:"proxy_policy"`
+		DecomposeGoals     *bool               `json:"decompose_goals"`
+		Concurrency        int                 `json:"concurrency"`
+		AutoResume         *bool               `json:"auto_resume"`
 	}
 	if !deepAssessmentBody(c, &req) {
 		return
@@ -180,6 +187,11 @@ func (h *AgentHandler) CreateDeepAssessment(c *gin.Context) {
 	req.Objective = strings.TrimSpace(req.Objective)
 	if req.Name == "" {
 		req.Name = deepassessment.Clip(req.Objective, 80)
+	}
+	language := deepassessment.NormalizeLanguage(req.Language)
+	if strings.TrimSpace(req.Language) != "" && language == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "不支持的输出语言（可选：zh-CN、en-US、ru-RU、ar-SA）"})
+		return
 	}
 	if req.Concurrency == 0 {
 		req.Concurrency = 2
@@ -222,7 +234,40 @@ func (h *AgentHandler) CreateDeepAssessment(c *gin.Context) {
 		decomposeGoals = *req.DecomposeGoals
 	}
 	now := time.Now().UTC()
-	t := &deepassessment.Task{ID: uuid.NewString(), AutoResume: autoResume, DecomposeGoals: decomposeGoals, NoiseProfile: strings.TrimSpace(req.NoiseProfile), OwnerID: session.UserID, ExecutorID: session.UserID, Name: req.Name, Objective: req.Objective, Scope: strings.TrimSpace(req.Scope), Criteria: strings.TrimSpace(req.Criteria), ProjectID: req.ProjectID, CollectionID: strings.TrimSpace(req.CollectionID), Role: req.Role, Model: req.Model, HITLPolicy: req.HITLPolicy, Concurrency: req.Concurrency, Status: "draft", Steps: []deepassessment.Step{}, Guidance: []string{}, CreatedAt: now, UpdatedAt: now}
+	proxyMode := strings.ToLower(strings.TrimSpace(req.ProxyMode))
+	if proxyMode == "inherit" {
+		proxyMode = ""
+	}
+	t := &deepassessment.Task{
+		ID:                 uuid.NewString(),
+		AutoResume:         autoResume,
+		DecomposeGoals:     decomposeGoals,
+		NoiseProfile:       strings.TrimSpace(req.NoiseProfile),
+		CapabilityPolicy:   strings.ToLower(strings.TrimSpace(req.CapabilityPolicy)),
+		FallbackModels:     req.FallbackModels,
+		NoYieldMinutes:     req.NoYieldMinutes,
+		NoYieldMinSeverity: strings.ToLower(strings.TrimSpace(req.NoYieldMinSeverity)),
+		ProxyMode:          proxyMode,
+		ProxyPolicy:        req.ProxyPolicy,
+		OwnerID:            session.UserID,
+		ExecutorID:         session.UserID,
+		Name:               req.Name,
+		Objective:          req.Objective,
+		Scope:              strings.TrimSpace(req.Scope),
+		Criteria:           strings.TrimSpace(req.Criteria),
+		ProjectID:          req.ProjectID,
+		CollectionID:       strings.TrimSpace(req.CollectionID),
+		Role:               req.Role,
+		Model:              req.Model,
+		Language:           language,
+		HITLPolicy:         req.HITLPolicy,
+		Concurrency:        req.Concurrency,
+		Status:             "draft",
+		Steps:              []deepassessment.Step{},
+		Guidance:           []string{},
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
 	if suppliedCriteria != "" && suppliedCriteria != strings.TrimSpace(req.Objective) {
 		t.AcceptanceMode = deepassessment.AcceptanceModePerItem
 	}
@@ -276,10 +321,11 @@ func deepAssessmentView(c *gin.Context, t *deepassessment.Task) gin.H {
 		}
 	}
 	t = &copy
+	stall := t.StallDiagnostic()
 	limit, _ := strconv.Atoi(c.Query("step_limit"))
 	offset, _ := strconv.Atoi(c.Query("step_offset"))
 	if limit <= 0 {
-		return gin.H{"task": t}
+		return gin.H{"task": t, "stall": stall}
 	}
 	if limit > 200 {
 		limit = 200
@@ -328,7 +374,7 @@ func deepAssessmentView(c *gin.Context, t *deepassessment.Task) gin.H {
 			view.Steps = append(view.Steps, steps[total-1-i])
 		}
 	}
-	return gin.H{"task": &view, "step_total": total, "step_offset": offset, "step_next_offset": end, "step_has_more": end < total, "intent_counts": counts}
+	return gin.H{"task": &view, "stall": stall, "step_total": total, "step_offset": offset, "step_next_offset": end, "step_has_more": end < total, "intent_counts": counts}
 }
 
 func (h *AgentHandler) GetDeepAssessment(c *gin.Context) {
@@ -436,12 +482,26 @@ func (h *AgentHandler) DeleteDeepAssessment(c *gin.Context) {
 
 func (h *AgentHandler) ControlDeepAssessment(c *gin.Context) {
 	var req struct {
-		Revision         *int64 `json:"revision"`
-		CleanupConfirmed bool   `json:"cleanup_confirmed"`
-		Message          string `json:"message"`
-		StepID           string `json:"step_id"`
-		Reconciled       bool   `json:"reconciled"`
-		Priority         int    `json:"priority"`
+		Revision           *int64               `json:"revision"`
+		CleanupConfirmed   bool                 `json:"cleanup_confirmed"`
+		Message            string               `json:"message"`
+		StepID             string               `json:"step_id"`
+		Reconciled         bool                 `json:"reconciled"`
+		Priority           int                  `json:"priority"`
+		AppendObjective    string               `json:"append_objective"`
+		AppendCriteria     string               `json:"append_criteria"`
+		AutoStart          *bool                `json:"auto_start"`
+		NewStep            *deepassessment.Step `json:"new_step"`
+		Concurrency        *int                 `json:"concurrency"`
+		Model              *string              `json:"model"`
+		Language           *string              `json:"language"`
+		FallbackModels     *[]string            `json:"fallback_models"`
+		NoiseProfile       *string              `json:"noise_profile"`
+		CapabilityPolicy   *string              `json:"capability_policy"`
+		NoYieldMinutes     *int                 `json:"no_yield_minutes"`
+		NoYieldMinSeverity *string              `json:"no_yield_min_severity"`
+		ProxyMode          *string              `json:"proxy_mode"`
+		ProxyPolicy        *config.ProxyConfig  `json:"proxy_policy"`
 	}
 	if !deepAssessmentBody(c, &req) {
 		return
@@ -475,24 +535,24 @@ func (h *AgentHandler) ControlDeepAssessment(c *gin.Context) {
 		return
 	}
 	automaticPending := deepassessment.Active(t.Status) || t.Status == "recovering" || t.Status == "waiting_retry" || t.Status == "waiting_progress"
-	if (action == "guidance" || action == "intent-guidance" || action == "intent-resume") && automaticPending && t.ExecutorID != session.UserID {
+	if (action == "guidance" || action == "intent-guidance" || action == "intent-resume" || action == "intent-unblock" || action == "intent-retire") && automaticPending && t.ExecutorID != session.UserID {
 		c.JSON(403, gin.H{"error": "请先暂停，再以当前账号继续任务后补充方向"})
 		return
 	}
-	if action == "intent-guidance" && automaticPending {
+	if (action == "intent-guidance" || action == "intent-unblock" || action == "intent-retire") && automaticPending {
 		if _, err = h.deepAssessmentRuntime.principal(t); err != nil {
 			c.JSON(403, gin.H{"error": err.Error()})
 			return
 		}
 	}
-	if action == "start" || action == "continue-stopped" || action == "answer" {
+	if action == "start" || action == "continue-stopped" || action == "reopen" || action == "resolve-deadlock" || action == "answer" {
 		if err = h.syncAssessmentAssets(assessmentActorFromSession(session), t); err != nil {
 			deepAssessmentError(c, err)
 			return
 		}
 	}
-	if action == "start" || action == "continue-stopped" || action == "answer" || action == "guidance" {
-		if action == "continue-stopped" && !security.SessionHasPermission(c, "agent:execute") {
+	if action == "start" || action == "continue-stopped" || action == "reopen" || action == "resolve-deadlock" || action == "answer" || action == "guidance" {
+		if (action == "continue-stopped" || action == "reopen" || action == "resolve-deadlock") && !security.SessionHasPermission(c, "agent:execute") {
 			c.JSON(403, gin.H{"error": "缺少执行权限"})
 			return
 		}
@@ -530,8 +590,9 @@ func (h *AgentHandler) ControlDeepAssessment(c *gin.Context) {
 			}
 		}
 	}
+	var resolvedRebound, resolvedRetired []string
 	switch action {
-	case "intent-pause", "intent-resume", "intent-priority", "intent-guidance":
+	case "intent-pause", "intent-resume", "intent-priority", "intent-guidance", "intent-unblock", "intent-retire":
 		if action == "intent-resume" && automaticPending {
 			if _, err = h.deepAssessmentRuntime.principal(t); err != nil {
 				c.JSON(403, gin.H{"error": err.Error()})
@@ -539,12 +600,55 @@ func (h *AgentHandler) ControlDeepAssessment(c *gin.Context) {
 			}
 		}
 		err = h.deepAssessments.ControlStepAs(id, req.StepID, strings.TrimPrefix(action, "intent-"), req.Message, req.Priority, *req.Revision, session.UserID)
+	case "resolve-deadlock":
+		autoStart := true
+		if req.AutoStart != nil {
+			autoStart = *req.AutoStart
+		}
+		resolvedRebound, resolvedRetired, err = h.deepAssessments.ResolveDeadlock(id, session.UserID, *req.Revision, autoStart)
 	case "archive", "restore":
 		err = h.deepAssessments.SetArchived(id, *req.Revision, action == "archive")
 	case "start":
 		err = h.deepAssessments.Start(id, session.UserID, *req.Revision)
 	case "continue-stopped":
 		err = h.deepAssessments.ContinueStopped(id, session.UserID, *req.Revision)
+	case "reopen":
+		autoStart := true
+		if req.AutoStart != nil {
+			autoStart = *req.AutoStart
+		}
+		err = h.deepAssessments.ReopenTask(id, session.UserID, *req.Revision, deepassessment.ReopenInput{
+			AppendObjective: req.AppendObjective,
+			AppendCriteria:  req.AppendCriteria,
+			Guidance:        req.Message,
+			NewStep:         req.NewStep,
+			AutoStart:       autoStart,
+		})
+	case "runtime-config":
+		if req.Model != nil && strings.TrimSpace(*req.Model) != "" {
+			probe := *t
+			probe.Model = strings.TrimSpace(*req.Model)
+			if _, cfgErr := h.deepAssessmentRuntime.configuration(&probe); cfgErr != nil {
+				deepAssessmentError(c, cfgErr)
+				return
+			}
+		}
+		upd := deepassessment.RuntimeConfigUpdate{
+			Concurrency:        req.Concurrency,
+			Model:              req.Model,
+			Language:           req.Language,
+			NoiseProfile:       req.NoiseProfile,
+			CapabilityPolicy:   req.CapabilityPolicy,
+			NoYieldMinutes:     req.NoYieldMinutes,
+			NoYieldMinSeverity: req.NoYieldMinSeverity,
+			ProxyMode:          req.ProxyMode,
+			ProxyPolicy:        req.ProxyPolicy,
+		}
+		if req.FallbackModels != nil {
+			upd.HasFallbackModels = true
+			upd.FallbackModels = *req.FallbackModels
+		}
+		err = h.deepAssessments.UpdateRuntimeConfig(id, *req.Revision, upd)
 	case "pause", "cancel":
 		err = h.deepAssessments.Stop(id, *req.Revision, action == "cancel")
 	case "retry":
@@ -596,6 +700,10 @@ func (h *AgentHandler) ControlDeepAssessment(c *gin.Context) {
 		h.deepAssessmentRuntime.steer(id, req.Message)
 	}
 	response := deepAssessmentView(c, t)
+	if action == "resolve-deadlock" {
+		response["rebound"] = resolvedRebound
+		response["retired"] = resolvedRetired
+	}
 	if action == "continue-stopped" && t.Status == "waiting_input" {
 		response["start_error"] = "测评已恢复，待答复：" + t.Question
 	}
@@ -629,45 +737,55 @@ func (h *AgentHandler) DeepAssessmentReport(c *gin.Context) {
 		deepAssessmentError(c, err)
 		return
 	}
+	// The UI selects the language of the report template. A direct API
+	// request without a supported locale inherits the task's output language.
+	lang := deepassessment.NormalizeLanguage(c.Query("lang"))
+	if lang == "" {
+		lang = deepassessment.NormalizeLanguage(t.Language)
+	}
+	if lang == "" {
+		lang = deepassessment.LanguageChinese
+	}
+	labels := assessmentReportLocales[lang]
 	var b strings.Builder
-	fmt.Fprintf(&b, "生成时间：%s\n\n[打开本次测评](%s)\n\n", time.Now().UTC().Format(time.RFC3339), assessmentReportLink(c, t.ID, "", "overview"))
+	fmt.Fprintf(&b, labels.header, time.Now().UTC().Format(time.RFC3339), assessmentReportLink(c, t.ID, "", "overview"))
 	scopeReport := t.EffectiveScope()
 	if scopeReport == "" {
-		scopeReport = "无额外限制"
+		scopeReport = labels.unrestricted
 	}
-	fmt.Fprintf(&b, "# %s\n\n状态：%s\n\n## 目标\n%s\n\n## 范围\n%s\n\n## 验收条件\n%s\n\n## 当前结论\n%s\n\n## 路线\n%s\n", t.Name, t.Status, t.Objective, scopeReport, t.Criteria, t.Summary, t.Strategy)
-	fmt.Fprintf(&b, "\n## 运行记录\n\n类型：长程测评（当前状态见上方）\n\n累计规划：%d\n\n累计 Token：%d\n", t.Rounds, t.TokensUsed)
-	if err = h.appendAssessmentCoverageReport(c, t, &b); err != nil {
+	fmt.Fprintf(&b, labels.overview, t.Name, t.Status, t.Objective, scopeReport, t.Criteria, t.Summary, t.Strategy)
+	fmt.Fprintf(&b, labels.activity, t.Rounds, t.TokensUsed)
+	if err = h.appendAssessmentCoverageReport(c, t, &b, labels); err != nil {
 		deepAssessmentError(c, err)
 		return
 	}
-	if err = h.appendCoverageLedgerReport(t.ID, &b); err != nil {
+	if err = h.appendCoverageLedgerReport(t.ID, &b, labels); err != nil {
 		deepAssessmentError(c, err)
 		return
 	}
-	if err = h.appendAcceptanceReport(c, t, &b); err != nil {
+	if err = h.appendAcceptanceReport(c, t, &b, labels); err != nil {
 		deepAssessmentError(c, err)
 		return
 	}
-	if err = h.appendEvidenceComparisonReport(c, t, &b); err != nil {
+	if err = h.appendEvidenceComparisonReport(c, t, &b, labels); err != nil {
 		deepAssessmentError(c, err)
 		return
 	}
 	if len(t.Guidance) > 0 {
-		b.WriteString("\n## 人工补充\n")
+		b.WriteString(labels.guidance)
 		for _, note := range t.Guidance {
 			reportLiteral(&b, note)
 		}
 	}
 	for _, s := range t.Steps {
-		fmt.Fprintf(&b, "\n## %s · %s [%s]\n\n%s\n\n前置：%s\n\n%s\n\n执行会话：%s\n\n证据回执：%s\n", s.ID, s.Title, s.Status, s.Instruction, strings.Join(s.DependsOn, ", "), s.Summary, s.ConversationID, strings.Join(s.Evidence, ", "))
+		fmt.Fprintf(&b, labels.step, s.ID, s.Title, s.Status, s.Instruction, strings.Join(s.DependsOn, ", "), s.Summary, s.ConversationID, strings.Join(s.Evidence, ", "))
 		priority := s.Priority
 		if priority == 0 {
 			priority = 100
 		}
-		fmt.Fprintf(&b, "\n优先级：%d · 用户暂停：%t\n\n[打开来源意图与回执](%s)\n", priority, s.UserPaused, assessmentReportLink(c, t.ID, s.ID, "evidence"))
+		fmt.Fprintf(&b, labels.priority, priority, s.UserPaused, assessmentReportLink(c, t.ID, s.ID, "evidence"))
 		if len(s.Guidance) > 0 {
-			b.WriteString("\n### 对此意图的人工补充\n")
+			b.WriteString(labels.stepGuidance)
 			for _, note := range s.Guidance {
 				reportLiteral(&b, note)
 			}
@@ -680,16 +798,17 @@ func (h *AgentHandler) DeepAssessmentReport(c *gin.Context) {
 			return
 		}
 		for _, fact := range facts {
-			fmt.Fprintf(&b, "\n## 事实 %s · %s [%s]\n\n%s\n\n来源意图：%s\n\n原始回执：%s\n", fact.ID, fact.Summary, fact.Confidence, fact.Body, fact.StepID, strings.Join(fact.Evidence, ", "))
+			fmt.Fprintf(&b, labels.fact, fact.ID, fact.Summary, fact.Confidence, fact.Body, fact.StepID, strings.Join(fact.Evidence, ", "))
 		}
 		if len(facts) < 20 {
 			break
 		}
 	}
-	if err = h.appendAssessmentFindingsReport(c, t, &b); err != nil {
+	if err = h.appendAssessmentFindingsReport(c, t, &b, labels); err != nil {
 		deepAssessmentError(c, err)
 		return
 	}
+	c.Header("Content-Language", lang)
 	c.Header("Content-Disposition", `attachment; filename="task-`+t.ID+`.md"`)
 	c.Data(200, "text/markdown; charset=utf-8", []byte(b.String()))
 }

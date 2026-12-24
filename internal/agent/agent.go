@@ -192,6 +192,7 @@ type Tool struct {
 type FunctionDefinition struct {
 	OutputSchema map[string]interface{} `json:"-"`
 	Annotations  map[string]bool        `json:"-"`
+	Namespace    string                 `json:"-"`
 	Name         string                 `json:"name"`
 	Description  string                 `json:"description"`
 	Parameters   map[string]interface{} `json:"parameters"`
@@ -303,7 +304,9 @@ func (a *Agent) getAvailableTools(roleTools []string) []Tool {
 		// 如果指定了角色工具列表，只添加在列表中的工具
 		if len(roleToolSet) > 0 {
 			toolKey := mcpTool.Name // 内置工具使用工具名称作为key
-			if !roleToolSet[toolKey] {
+			// Web search is a system-wide research capability, including role-bound
+			// deep assessments. Execution still requires agent:execute.
+			if !roleToolSet[toolKey] && toolKey != builtin.ToolWebSearch && toolKey != builtin.ToolWebFetch && toolKey != builtin.ToolHTTPRequest && toolKey != builtin.ToolReadHTTPEvidence && toolKey != builtin.ToolBindHTTPEvidence {
 				continue // 不在角色工具列表中，跳过
 			}
 		}
@@ -394,10 +397,12 @@ func (a *Agent) getAvailableTools(roleTools []string) []Tool {
 					}
 				}
 
+				mcpNamespace, _, _ := strings.Cut(openAIName, "__")
 				tools = append(tools, Tool{
 					Type: "function",
 					Function: FunctionDefinition{
 						OutputSchema: externalTool.OutputSchema, Annotations: externalTool.Annotations,
+						Namespace:   mcpNamespace,
 						Name:        openAIName, // 使用符合OpenAI规范的名称
 						Description: description,
 						Parameters:  convertedSchema,

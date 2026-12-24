@@ -22,6 +22,7 @@ import (
 	"cyberstrike-ai/internal/config"
 	"cyberstrike-ai/internal/database"
 	"cyberstrike-ai/internal/deepassessment"
+	"cyberstrike-ai/internal/mcp"
 	"cyberstrike-ai/internal/mcp/builtin"
 	"cyberstrike-ai/internal/multiagent"
 	"cyberstrike-ai/internal/openai"
@@ -225,7 +226,11 @@ func (h *AgentHandler) TaskManager() *AgentTaskManager {
 
 // CancelRunningTaskForConversation stops any in-flight agent work for the conversation (idempotent).
 func (h *AgentHandler) CancelRunningTaskForConversation(conversationID string) {
-	if h == nil || conversationID == "" || h.tasks == nil {
+	if h == nil || strings.TrimSpace(conversationID) == "" {
+		return
+	}
+	h.stopASMAgentContinuation(conversationID)
+	if h.tasks == nil {
 		return
 	}
 	ok, err := h.tasks.CancelTask(conversationID, ErrTaskCancelled)
@@ -240,7 +245,22 @@ func (h *AgentHandler) CancelRunningTaskForConversation(conversationID string) {
 			h.logger.Info("已取消会话运行中任务", zap.String("conversationId", conversationID))
 		}
 	}
+}
 
+func (h *AgentHandler) stopASMAgentContinuation(conversationID string) {
+	if h == nil || h.db == nil || strings.TrimSpace(conversationID) == "" {
+		return
+	}
+	count, err := h.db.StopASMAgentContinuationsForConversation(conversationID, "用户主动停止来源 Agent 对话，不再自动恢复")
+	if err != nil {
+		if h.logger != nil {
+			h.logger.Warn("停止 ASM Agent 联动失败", zap.String("conversationId", conversationID), zap.Error(err))
+		}
+		return
+	}
+	if count > 0 && h.logger != nil {
+		h.logger.Info("用户停止对话，已取消 ASM Agent 自动恢复", zap.String("conversationId", conversationID), zap.Int64("count", count))
+	}
 }
 
 // ConversationTaskRuntimeState exposes the authoritative live state and start
@@ -285,6 +305,9 @@ func NewAgentHandler(agent *agent.Agent, db *database.DB, cfg *config.Config, lo
 
 	bus := NewTaskEventBus()
 	tm := NewAgentTaskManager()
+	if db != nil {
+		tm.conversationExists = db.ConversationExists
+	}
 	tm.SetTaskEventBus(bus)
 	handler := &AgentHandler{
 		agent:            agent,
@@ -414,6 +437,9 @@ type ChatRequest struct {
 	Finalization         ChatFinalizationRequest `json:"finalization,omitempty"`
 	// Orchestration 仅对 /api/multi-agent、/api/multi-agent/stream：deep | plan_execute | supervisor；空则等同 deep。机器人/批量等无请求体时由服务端默认 deep。/api/agent* 不使用此字段。
 	Orchestration string `json:"orchestration,omitempty"`
+	// AgentProfile 仅多代理：编排配置（主代理 ID）。省略时沿用对话已保存的选择；空字符串表示恢复项目默认/模式默认。
+	// 选中后其编排模式覆盖 Orchestration，且只能委派该编排配置白名单中的子代理。
+	AgentProfile *string `json:"agentProfile,omitempty"`
 }
 
 func (h *AgentHandler) configForAIChannel(channelID string) (*config.Config, string, error) {
@@ -760,6 +786,10 @@ func (h *AgentHandler) finalizeRobotAgentError(ctx context.Context, assistantMes
 		_, _ = h.db.Exec("UPDATE messages SET content = ?, updated_at = ? WHERE id = ?", errMsg, time.Now(), assistantMessageID)
 		_ = h.db.AddProcessDetail(assistantMessageID, conversationID, "error", errMsg, nil)
 	}
+	h.publishProgressToTaskEventBus(conversationID, "error", errMsg, map[string]interface{}{
+		"conversationId": conversationID,
+		"messageId":      assistantMessageID,
+	})
 	return "", conversationID, errMA
 }
 
@@ -779,6 +809,12 @@ func (h *AgentHandler) finalizeRobotAgentSuccess(taskCtx context.Context, assist
 	if resultMA.LastAgentTraceInput != "" || resultMA.LastAgentTraceOutput != "" {
 		_ = h.db.SaveAgentTrace(conversationID, resultMA.LastAgentTraceInput, resultMA.LastAgentTraceOutput)
 	}
+	h.publishProgressToTaskEventBus(conversationID, "response", responseText, map[string]interface{}{
+		"conversationId":  conversationID,
+		"messageId":       assistantMessageID,
+		"finalizable":     decision.Finalizable,
+		"mcpExecutionIds": resultMA.MCPExecutionIDs,
+	})
 	return responseText, conversationID, nil
 }
 
@@ -829,6 +865,12 @@ func (h *AgentHandler) runRobotMultiAgentWithRetry(
 
 // ProcessMessageForRobot 供机器人（企业微信/钉钉/飞书）调用：Agent 单/多代理执行路径（含 progressCallback、过程详情），仅不发送 SSE，最后返回完整回复
 func (h *AgentHandler) ProcessMessageForRobot(ctx context.Context, platform string, principal authctx.Principal, conversationID, message, role, agentMode string) (response string, convID string, err error) {
+	return h.ProcessMessageForRobotAt(ctx, platform, principal, conversationID, message, role, agentMode, time.Time{})
+}
+
+// ProcessMessageForRobotAt executes a system/robot turn while preserving the
+// logical beginning of the foreground turn that scheduled it (e.g. ASM continuation).
+func (h *AgentHandler) ProcessMessageForRobotAt(ctx context.Context, platform string, principal authctx.Principal, conversationID, message, role, agentMode string, logicalStartedAt time.Time, acceptedCallbacks ...func() error) (response string, convID string, err error) {
 	ownerUserID := strings.TrimSpace(principal.UserID)
 	if ownerUserID == "" {
 		return "", "", fmt.Errorf("authenticated robot principal is required")
@@ -858,6 +900,36 @@ func (h *AgentHandler) ProcessMessageForRobot(ctx context.Context, platform stri
 		if exists, getErr := h.db.ConversationExists(conversationID); getErr != nil || !exists || !h.db.UserCanAccessResource(ownerUserID, principal.ScopeFor("chat:write"), "conversation", conversationID) {
 			return "", "", fmt.Errorf("对话不存在")
 		}
+		if archived, archErr := h.db.IsConversationArchived(conversationID); archErr == nil && archived {
+			return "", "", fmt.Errorf("对话已归档，请先恢复对话后再继续发送消息")
+		}
+	}
+
+	// Claim conversation execution slot before persisting messages so deferred
+	// queue retries are race-safe and never insert duplicate turn messages.
+	taskCtx, cancelWithCause := context.WithCancelCause(ctx)
+	startedTask, startErr := h.tasks.StartTaskAt(conversationID, message, cancelWithCause, logicalStartedAt)
+	if startErr != nil {
+		cancelWithCause(nil)
+		if errors.Is(startErr, ErrTaskAlreadyRunning) {
+			return "", conversationID, fmt.Errorf("%w: 当前会话已有任务正在执行中，请稍后再试", ErrTaskAlreadyRunning)
+		}
+		return "", conversationID, fmt.Errorf("无法启动任务: %w", startErr)
+	}
+	taskRunID := startedTask.RunID
+	defer cancelWithCause(nil)
+	taskStatus := "failed"
+	defer func() {
+		if taskRunID == "" {
+			return
+		}
+		if cleanupErr := h.tasks.FinishTaskRun(conversationID, taskRunID, taskStatus); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		}
+	}()
+	h.activateHITLForConversation(conversationID, nil)
+	if h.hitlManager != nil {
+		defer h.hitlManager.DeactivateConversation(conversationID)
 	}
 
 	agentHistoryMessages, err := h.loadHistoryFromAgentTrace(conversationID)
@@ -896,31 +968,45 @@ func (h *AgentHandler) ProcessMessageForRobot(ctx context.Context, platform stri
 	var assistantMessageID string
 	if assistantMsg != nil {
 		assistantMessageID = assistantMsg.ID
+		if !logicalStartedAt.IsZero() {
+			if timingErr := h.db.SetMessageTurnStartedAt(assistantMessageID, logicalStartedAt); timingErr != nil {
+				h.logger.Warn("机器人：保存续跑逻辑开始时间失败", zap.Error(timingErr), zap.String("messageId", assistantMessageID))
+			}
+		}
 	}
 
-	// 注册运行中任务并向 taskEventBus 镜像进度事件，供 Web 端 task-events 补流。
-	taskCtx, cancelWithCause := context.WithCancelCause(ctx)
-	defer cancelWithCause(nil)
-	taskStatus := "completed"
-	var taskRunID string
-	defer func() {
-		if taskRunID == "" {
-			return
+	for _, accepted := range acceptedCallbacks {
+		if accepted == nil {
+			continue
 		}
-		if cleanupErr := h.tasks.FinishTaskRun(conversationID, taskRunID, taskStatus); cleanupErr != nil {
-			err = errors.Join(err, cleanupErr)
+		if acceptedErr := accepted(); acceptedErr != nil {
+			taskStatus = "failed"
+			return "", conversationID, acceptedErr
 		}
-	}()
-	if startedTask, err := h.tasks.StartTask(conversationID, message, cancelWithCause); err != nil {
-		if errors.Is(err, ErrTaskAlreadyRunning) {
-			return "", conversationID, fmt.Errorf("当前会话已有任务正在执行中，请稍后再试")
-		}
-		return "", conversationID, fmt.Errorf("无法启动任务: %w", err)
-	} else {
-		taskRunID = startedTask.RunID
 	}
+
 	taskCtx = h.tasks.BindProcessScope(taskCtx, conversationID, taskRunID)
+	taskCtx = mcp.WithMCPConversationID(taskCtx, conversationID)
+	taskCtx = mcp.WithToolRunRegistry(taskCtx, h.tasks)
+	taskCtx = mcp.WithAgentExecuteRunRegistry(taskCtx, h.tasks)
+	busSend := func(eventType, msgText string, data interface{}) {
+		h.publishProgressToTaskEventBus(conversationID, eventType, msgText, data)
+	}
+	taskCtx = multiagent.WithAgentRuntimeCancelRegistrar(taskCtx, func(cancel func(error) bool) func() {
+		return h.tasks.BindAgentRuntimeCancel(conversationID, cancel)
+	})
+	taskCtx = multiagent.WithAgentTurnLoopInterruptRegistrar(taskCtx, func(push func(string) bool) func() {
+		return h.tasks.BindAgentTurnLoopInterrupt(conversationID, push)
+	})
+	taskCtx = multiagent.WithHITLToolInterceptor(taskCtx, func(callCtx context.Context, toolName, arguments string) (string, error) {
+		return h.interceptHITLForAgentTool(callCtx, cancelWithCause, conversationID, assistantMessageID, busSend, toolName, arguments)
+	})
+	h.publishProgressToTaskEventBus(conversationID, "conversation", "", map[string]interface{}{
+		"conversationId":     conversationID,
+		"assistantMessageId": assistantMessageID,
+	})
 	progressCallback := h.createProgressCallback(taskCtx, cancelWithCause, conversationID, assistantMessageID, nil)
+	taskStatus = "completed"
 
 	robotMode := config.NormalizeAgentMode(agentMode)
 	if err := h.db.SetConversationAgentMode(conversationID, robotMode); err != nil {
@@ -1757,6 +1843,7 @@ func (h *AgentHandler) CancelAgentLoop(c *gin.Context) {
 
 	var cause error = ErrTaskCancelled
 	msg := "已提交取消请求，任务将在当前步骤完成后停止。"
+	h.stopASMAgentContinuation(req.ConversationID)
 	h.cancelRunningMCPToolsForConversation(req.ConversationID)
 	h.tasks.AbortActiveAgentExecute(req.ConversationID, "")
 	ok, err := h.tasks.CancelTask(req.ConversationID, cause)
@@ -1919,6 +2006,7 @@ type BatchTaskRequest struct {
 	ProjectID    string   `json:"projectId,omitempty"`      // 队列内子对话绑定的项目（可选）
 	CollectionID string   `json:"collectionId,omitempty"`   // 与信息收集、深度测评共用的资产集合
 	Concurrency  int      `json:"concurrency,omitempty"`    // 同时执行的子任务数，默认 1，最大 8
+	AgentProfile string   `json:"agentProfile,omitempty"`   // 多代理编排配置（主代理 ID）；指定后按其编排模式执行
 }
 
 // batchQueueWantsAgent 队列是否配置为走 Agent 多代理。
@@ -1978,6 +2066,15 @@ func (h *AgentHandler) CreateBatchQueue(c *gin.Context) {
 	}
 
 	agentMode := config.NormalizeAgentMode(req.AgentMode)
+	agentProfile := strings.TrimSpace(req.AgentProfile)
+	if agentProfile != "" {
+		profile, err := multiagent.LookupAgentProfile(h.agentsMarkdownDir, agentProfile)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		agentMode = profile.Mode
+	}
 	scheduleMode := normalizeBatchQueueScheduleMode(req.ScheduleMode)
 	cronExpr := strings.TrimSpace(req.CronExpr)
 	var nextRunAt *time.Time
@@ -2002,6 +2099,12 @@ func (h *AgentHandler) CreateBatchQueue(c *gin.Context) {
 	}
 	if strings.TrimSpace(req.CollectionID) != "" {
 		if err := h.batchTaskManager.SetQueueCollection(queue.ID, req.CollectionID); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "queueId": queue.ID})
+			return
+		}
+	}
+	if agentProfile != "" {
+		if err := h.batchTaskManager.SetQueueAgentProfile(queue.ID, agentProfile); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "queueId": queue.ID})
 			return
 		}
@@ -2201,10 +2304,22 @@ func (h *AgentHandler) UpdateBatchQueueMetadata(c *gin.Context) {
 		Role        string  `json:"role"`
 		AgentMode   string  `json:"agentMode"`
 		Concurrency *int    `json:"concurrency"`
+		// AgentProfile 省略表示不修改；空字符串表示清除。
+		AgentProfile *string `json:"agentProfile"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	}
+	if req.AgentProfile != nil {
+		if id := strings.TrimSpace(*req.AgentProfile); id != "" {
+			profile, err := multiagent.LookupAgentProfile(h.agentsMarkdownDir, id)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
+			}
+			req.AgentMode = profile.Mode
+		}
 	}
 	var policies []string
 	if req.HITLPolicy != nil {
@@ -2213,6 +2328,12 @@ func (h *AgentHandler) UpdateBatchQueueMetadata(c *gin.Context) {
 	if err := h.batchTaskManager.UpdateQueueMetadata(queueID, req.Title, req.Role, req.AgentMode, req.Concurrency, policies...); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	}
+	if req.AgentProfile != nil {
+		if err := h.batchTaskManager.SetQueueAgentProfile(queueID, *req.AgentProfile); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 	}
 	updated, _ := h.batchTaskManager.GetBatchQueue(queueID)
 	c.JSON(http.StatusOK, gin.H{"queue": updated})

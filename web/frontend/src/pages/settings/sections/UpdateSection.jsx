@@ -8,7 +8,7 @@ import { api, errorMessage } from '../../../lib/http';
 import { useAuth } from '../../../lib/auth';
 import { useT } from '../../../lib/i18n';
 import { useResource } from '../../../components/hooks';
-import { ErrorBanner, KeyValueList, SectionCard, toastSuccess, toastWarning } from '../../../components/ui';
+import { confirmAction, ErrorBanner, KeyValueList, SectionCard, toastSuccess, toastWarning } from '../../../components/ui';
 import { formatDateTime, formatNumber, truncate } from '../../../lib/format';
 import { Hint, LoadingBlock, Mono, PermissionBanner } from './common';
 
@@ -40,10 +40,10 @@ function jobStateColor(state) {
 }
 
 function updateBlocker(t, status) {
+    if (status.rollbackPending) return t('updateUi.rollbackPending');
     if (!status.installed) return t('update.blockedNotGitTree');
     if (status.diverged) return t('update.blockedDiverged', { ahead: status.ahead, behind: status.behind });
     if (!status.updateAvailable && !status.buildPending) return '';
-    if (status.rollbackPending) return t('updateUi.rollbackPending');
     if (status.blockingChanges?.length) return t('update.blockedLocalEdits', { n: status.blockingChanges.length });
     return '';
 }
@@ -59,9 +59,12 @@ export default function UpdateSection() {
     const [action, setAction] = useState('');
     const [checkResult, setCheckResult] = useState(null);
     const [actionError, setActionError] = useState(null);
-    const [activationBootID, setActivationBootID] = useState(null);
+    const [rollbackError, setRollbackError] = useState(null);
+    const [activation, setActivation] = useState(null);
     const [sourceDraft, setSourceDraft] = useState(null);
+    const [channelDraft, setChannelDraft] = useState(null);
     const [branchDraft, setBranchDraft] = useState(null);
+    const [proxyDraft, setProxyDraft] = useState(null);
     const [branchSearch, setBranchSearch] = useState('');
     const [remoteBranches, setRemoteBranches] = useState([]);
     const [remoteDefaultBranch, setRemoteDefaultBranch] = useState('');
@@ -76,19 +79,33 @@ export default function UpdateSection() {
     const running = job?.state === 'running';
     const restarting = job?.state === 'succeeded' && job.restartRequested;
     const watchedJob = running || restarting ? job.id : null;
-    const previousBootID = activationBootID || consoleRes.data?.bootID;
-    const targetCommit = job?.result?.toCommit;
+    const jobActivation = activation?.id === job?.id ? activation : null;
+    const previousBootID = jobActivation?.bootID || consoleRes.data?.bootID;
+    const targetCommit = jobActivation?.target || job?.result?.toCommit;
     const reloadStatus = consoleRes.reload;
     const needsRestart = consoleRes.data?.needsRestart;
     const containerMode = Boolean(consoleRes.data?.containerMode);
     const source = consoleRes.data?.source;
     const sourceRepo = source?.repo || '';
+    const sourceChannel = source?.channel || 'stable';
     const sourceBranch = source?.branch || '';
+    const sourceProxy = source?.proxy || '';
     const sourceValue = sourceDraft ?? sourceRepo;
+    const channelValue = channelDraft ?? sourceChannel;
     const branchValue = branchDraft ?? sourceBranch;
-    const sourceChanged = sourceValue.trim() !== sourceRepo || branchValue.trim() !== sourceBranch;
+    const proxyValue = proxyDraft ?? sourceProxy;
+    const isBetaChannel = channelValue === 'beta';
+    const sourceChanged = sourceValue.trim() !== sourceRepo
+        || channelValue !== sourceChannel
+        || branchValue.trim() !== sourceBranch
+        || proxyValue.trim() !== sourceProxy;
     const busy = Boolean(action || running || restarting);
     const sourceBusy = savingSource || busy || consoleRes.loading;
+    const localStatus = consoleRes.data?.status;
+    const rollbackTarget = localStatus?.hasRollback && localStatus.rollbackTo;
+    const rollbackLabel = [localStatus?.rollbackVersion, shortCommit(rollbackTarget)].filter(Boolean).join(' · ');
+    const canRollback = canManage && !containerMode && !sourceBusy && Boolean(rollbackTarget);
+    const autoRestart = Boolean(consoleRes.data?.autoRestart ?? consoleRes.data?.canRestart);
 
     useEffect(() => {
         if (!watchedJob) return;
@@ -104,6 +121,11 @@ export default function UpdateSection() {
                         setCheckResult(null);
                         if (latest.state === 'succeeded') {
                             if (latest.result?.needsRestart) toastWarning(t('update.needsRestartToast'));
+                            else if (latest.kind === 'rollback') {
+                                // The previous binary is already live. Pick up its restored web assets too.
+                                window.location.reload();
+                                return;
+                            }
                             else toastSuccess(t('update.jobDoneToast'));
                         }
                         reloadStatus({ silent: true });
@@ -115,9 +137,15 @@ export default function UpdateSection() {
                     const status = await api.get('/system/update', undefined, { timeout: 5000 });
                     if (cancelled) return;
                     const newBoot = previousBootID && status.bootID && status.bootID !== previousBootID;
-                    const matchesBuild = !targetCommit || !status.buildRevision || status.buildRevision.startsWith(targetCommit);
+                    const revision = status.buildRevision || status.status?.commit;
+                    const matchesBuild = !targetCommit || (revision && (revision.startsWith(targetCommit) || targetCommit.startsWith(revision)));
                     if (newBoot && matchesBuild && !status.needsRestart) {
                         window.location.reload();
+                        return;
+                    }
+                    if (!newBoot && status.job?.id && status.job.id !== watchedJob) {
+                        setCheckResult(null);
+                        reloadStatus({ silent: true });
                         return;
                     }
                 }
@@ -133,16 +161,37 @@ export default function UpdateSection() {
         };
     }, [watchedJob, previousBootID, targetCommit, reloadStatus, t]);
 
+    const startJob = async (kind, target, allowDowngrade = false) => {
+        const body = kind === 'rollback'
+            ? { targetCommit: target, restart: autoRestart }
+            : allowDowngrade
+                ? { restart: autoRestart, allowDowngrade: true }
+                : { restart: autoRestart };
+        try {
+            const path = kind === 'rollback' ? '/system/update/rollback/job' : '/system/update/apply';
+            const response = await api.post(path, body);
+            if (!response?.job_id) throw new Error(t('updateUi.jobMissing'));
+            setActivation({ id: response.job_id, bootID: response.bootID, target });
+            setJob({ id: response.job_id, kind, state: response.state || 'running', restartRequested: autoRestart });
+        } catch (error) {
+            if (error.status !== 409 || !error.payload?.job?.id) throw error;
+            setActivation({ id: error.payload.job.id, bootID: error.payload.bootID });
+            setJob(error.payload.job);
+        }
+    };
+
     const update = async () => {
-        if (!canManage || containerMode || sourceBusy || sourceChanged) return;
+        if (!canManage || containerMode || sourceBusy || sourceChanged || localStatus?.rollbackPending) return;
         setAction('checking');
         setActionError(null);
+        setRollbackError(null);
         setCheckResult(null);
         let applyRequested = false;
         try {
             const { status } = await api.post('/system/update/check', {});
             if (!status) throw new Error(t('updateUi.statusMissing'));
             setCheckResult(status);
+            consoleRes.setData(previous => ({ ...previous, status }));
             if (status.checkError) return;
 
             const blocker = updateBlocker(t, status);
@@ -157,20 +206,36 @@ export default function UpdateSection() {
                 return;
             }
 
-            applyRequested = true;
-            setAction('starting');
-            const restart = Boolean(consoleRes.data?.autoRestart ?? consoleRes.data?.canRestart);
-            const response = await api.post('/system/update/apply', { restart });
-            if (!response?.job_id) throw new Error(t('updateUi.jobMissing'));
-            setActivationBootID(response.bootID || null);
-            setJob({ id: response.job_id, kind: 'apply', state: response.state || 'running', restartRequested: restart });
-        } catch (error) {
-            const existingJob = error.status === 409 && error.payload?.job;
-            if (applyRequested && existingJob?.id) {
-                setActivationBootID(error.payload.bootID || null);
-                setJob(existingJob);
+            if (status.channelDowngrade) {
+                const tagLabel = status.targetTag || '—';
+                confirmAction({
+                    title: t('updateUi.confirmDowngradeTitle', { tag: tagLabel }, `回退至正式版 ${tagLabel}`),
+                    content: t(
+                        'updateUi.confirmDowngradeDesc',
+                        { tag: tagLabel, n: status.ahead || 0 },
+                        `当前代码包含领先正式版 ${tagLabel} 的 ${status.ahead || 0} 个开发提交。确认后将切换到正式版标签 ${tagLabel} 并重新编译（配置文件、数据、角色与技能等本地内容会自动保留）。`
+                    ),
+                    okText: t('updateUi.confirmDowngradeBtn', null, '确认回退并更新'),
+                    cancelText: t('common.cancel', null, '取消'),
+                    onOk: async () => {
+                        setAction('starting');
+                        try {
+                            await startJob('apply', undefined, true);
+                        } catch (error) {
+                            setActionError(new Error(t('update.applyFailed', { reason: errorMessage(error) })));
+                            reloadStatus({ silent: true });
+                        } finally {
+                            setAction('');
+                        }
+                    }
+                });
                 return;
             }
+
+            applyRequested = true;
+            setAction('starting');
+            await startJob('apply');
+        } catch (error) {
             setActionError(new Error(t(applyRequested ? 'update.applyFailed' : 'update.checkFailed', { reason: errorMessage(error) })));
             if (applyRequested) reloadStatus({ silent: true });
         } finally {
@@ -178,12 +243,41 @@ export default function UpdateSection() {
         }
     };
 
+    const confirmRollback = () => {
+        if (!canRollback) return;
+        confirmAction({
+            title: t('update.rollbackBtn'),
+            content: <>{t('update.confirmRollback', { commit: rollbackLabel })} {t(autoRestart ? 'update.rollbackAutoRestart' : 'update.restartNotWired')}</>,
+            okText: t('common.confirm'),
+            cancelText: t('common.cancel'),
+            onOk: async () => {
+                setAction('rollback');
+                setRollbackError(null);
+                setActionError(null);
+                setCheckResult(null);
+                try {
+                    await startJob('rollback', rollbackTarget);
+                } catch (error) {
+                    const reason = error.status === 404 ? t('update.rollbackNeedsNewService') : errorMessage(error);
+                    setRollbackError(new Error(t('update.rollbackFailed', { reason })));
+                    await reloadStatus({ silent: true });
+                } finally {
+                    setAction('');
+                }
+            }
+        });
+    };
+
     const fetchBranches = async () => {
         setLoadingBranches(true);
         setSourceError(null);
         try {
-            const repoQuery = sourceValue.trim();
-            const payload = await api.get('/system/update/branches', repoQuery ? { repo: repoQuery } : undefined);
+            const repoTrimmed = sourceValue.trim();
+            const proxyTrimmed = proxyValue.trim();
+            const query = {};
+            if (repoTrimmed !== sourceRepo || repoTrimmed) query.repo = repoTrimmed;
+            if (proxyTrimmed !== sourceProxy || proxyTrimmed) query.proxy = proxyTrimmed;
+            const payload = await api.get('/system/update/branches', Object.keys(query).length > 0 ? query : undefined);
             const list = Array.isArray(payload?.branches) ? payload.branches : [];
             setRemoteBranches(list);
             setRemoteDefaultBranch(payload?.defaultBranch || '');
@@ -203,14 +297,18 @@ export default function UpdateSection() {
         try {
             const payload = await api.post('/system/update/source', {
                 repo: sourceValue.trim(),
-                branch: branchValue.trim()
+                channel: channelValue,
+                branch: branchValue.trim(),
+                proxy: proxyValue.trim()
             });
             if (!payload?.source || typeof payload.source.repo !== 'string') {
                 throw new Error(t('updateUi.sourceResponseMissing', null, '服务端未返回更新源，刷新后可核对配置。'));
             }
             consoleRes.setData(previous => ({ ...previous, source: payload.source }));
             setSourceDraft(null);
+            setChannelDraft(null);
             setBranchDraft(null);
+            setProxyDraft(null);
             setCheckResult(null);
             setActionError(null);
             toastSuccess(t('update.sourceSaveOk', null, '更新源已保存'));
@@ -229,18 +327,40 @@ export default function UpdateSection() {
     const snapshot = checkResult || consoleRes.data?.status || {};
     const binaryBuiltAt = consoleRes.data?.binaryBuiltAt;
 
+    const activeChannel = source?.channel || snapshot.channel || 'stable';
+
     const facts = [
         { label: t('update.root', null, '安装目录'), value: <Mono>{snapshot.root || '—'}</Mono> },
         { label: t('update.gitTree', null, 'Git 安装树'), value: yesNo(t, snapshot.installed) },
-        { label: t('update.branch', null, '当前分支'), value: snapshot.branch || '—' },
         {
-            label: t('updateUi.targetBranch', null, '目标分支'),
-            value: sourceBranch
-                ? <Space spacing={4}><Mono>{sourceBranch}</Mono>{snapshot.branch && sourceBranch !== snapshot.branch && <Tag size="small" color="amber">{t('updateUi.branchSwitchPending', null, '待切换')}</Tag>}</Space>
-                : <Text type="tertiary">{t('updateUi.followDefaultBranch', null, '跟随仓库默认分支')}</Text>
+            label: t('updateUi.channel', null, '更新通道'),
+            value: activeChannel === 'beta'
+                ? <Tag size="small" color="amber">{t('updateUi.channelBetaTag', null, 'Beta 版（开发提交）')}</Tag>
+                : <Tag size="small" color="green">{t('updateUi.channelStableTag', null, '正式版（稳定标签）')}</Tag>
         },
+        { label: t('update.branch', null, '当前分支'), value: snapshot.branch || '—' },
+        activeChannel === 'beta'
+            ? {
+                label: t('updateUi.targetBranch', null, '目标分支'),
+                value: sourceBranch
+                    ? <Space spacing={4}><Mono>{sourceBranch}</Mono>{snapshot.branch && sourceBranch !== snapshot.branch && <Tag size="small" color="amber">{t('updateUi.branchSwitchPending', null, '待切换')}</Tag>}</Space>
+                    : <Text type="tertiary">{t('updateUi.followDefaultBranch', null, '跟随仓库默认分支')}</Text>
+            }
+            : {
+                label: t('updateUi.targetRelease', null, '目标正式版'),
+                value: snapshot.targetTag
+                    ? <Mono>{snapshot.targetTag}</Mono>
+                    : <Text type="tertiary">{t('updateUi.followLatestStableTag', null, '跟随最新正式版标签（vX.Y.Z）')}</Text>
+            },
         { label: t('updateUi.repo', null, '更新源仓库'), value: <Mono>{source?.repo || source?.defaultRepo || snapshot.repo || '—'}</Mono> },
+        {
+            label: t('updateUi.proxy', null, '更新代理'),
+            value: (source?.proxy || snapshot.proxy)
+                ? <Mono>{source?.proxy || snapshot.proxy}</Mono>
+                : <Text type="tertiary">{t('updateUi.followSystemEnv', null, '跟随系统环境')}</Text>
+        },
         { label: t('update.commit', null, '当前提交'), value: <Mono>{shortCommit(snapshot.commit)}</Mono> },
+        !containerMode && { label: t('update.previousVersion'), value: rollbackTarget ? <Mono>{rollbackLabel}</Mono> : t('update.rollbackMissing') },
         { label: t('update.subject', null, '提交说明'), value: truncate(snapshot.subject || '—', 80) },
         { label: t('update.committedAt', null, '提交时间'), value: snapshot.committedAt ? formatDateTime(snapshot.committedAt) : '—' },
         { label: t('update.runningBuild', null, '运行构建'), value: consoleRes.data?.buildRevision ? shortCommit(consoleRes.data.buildRevision) : '—' },
@@ -267,16 +387,19 @@ export default function UpdateSection() {
                 title={t('update.installTitle', null, '安装信息')}
                 description={t('updateUi.pageHint')}
                 extra={(
-                    <Space>
-                        <Button icon={<IconRefresh />} onClick={() => reloadStatus()} loading={consoleRes.loading} disabled={savingSource || busy}>
+                    <Space wrap>
+                        <Button icon={<IconRefresh aria-hidden="true" />} onClick={() => { setCheckResult(null); reloadStatus(); }} loading={consoleRes.loading} disabled={savingSource || busy}>
                             {t('common.refresh', null, '刷新')}
+                        </Button>
+                        <Button disabled={!canRollback} loading={action === 'rollback'} onClick={confirmRollback}>
+                            {t('update.rollbackBtn')}
                         </Button>
                         <Button
                             theme="solid"
                             type="primary"
                             icon={<IconDownload aria-hidden="true" />}
-                            loading={Boolean(action)}
-                            disabled={!canManage || containerMode || sourceBusy || sourceChanged}
+                            loading={action === 'checking' || action === 'starting'}
+                            disabled={!canManage || containerMode || sourceBusy || sourceChanged || localStatus?.rollbackPending}
                             onClick={update}
                         >
                             {t(action === 'checking' ? 'update.checking' : action === 'starting' ? 'updateUi.starting' : 'updateUi.updateButton')}
@@ -284,6 +407,8 @@ export default function UpdateSection() {
                     </Space>
                 )}
             >
+                <ErrorBanner error={rollbackError} />
+                {localStatus?.rollbackPending && <Hint>{t('update.rollbackPendingHint')}</Hint>}
                 {containerMode && (
                     <Banner
                         type="info"
@@ -325,55 +450,98 @@ export default function UpdateSection() {
                             />
                         </label>
                         <div className="settings-field" style={{ marginTop: 12 }}>
-                            <Text size="small" type="tertiary">{t('updateUi.targetBranchLabel', null, '目标分支（留空 = 跟随仓库默认分支）')}</Text>
-                            <Space style={{ width: '100%' }} wrap>
+                            <Text size="small" type="tertiary">{t('updateUi.channelLabel', null, '更新通道')}</Text>
+                            <div>
                                 <Select
-                                    value={branchValue || undefined}
+                                    value={channelValue}
                                     onChange={value => {
-                                        setBranchDraft(value || '');
-                                        setBranchSearch('');
+                                        setChannelDraft(value || 'stable');
                                         setSourceError(null);
                                     }}
-                                    onSearch={value => setBranchSearch(String(value || ''))}
-                                    onDropdownVisibleChange={visible => {
-                                        if (visible && remoteBranches.length === 0 && !loadingBranches) {
-                                            fetchBranches();
-                                        }
-                                    }}
-                                    placeholder={t('updateUi.targetBranchPlaceholder', null, '留空跟随默认分支，或选择/输入分支名')}
-                                    filter
-                                    showClear
-                                    loading={loadingBranches}
                                     disabled={!canManage || savingSource}
-                                    style={{ width: 340, maxWidth: '100%' }}
+                                    style={{ width: 420, maxWidth: '100%' }}
+                                    aria-label={t('updateUi.channelLabel', null, '更新通道')}
                                     optionList={[
-                                        ...new Set([
-                                            ...(remoteBranches || []),
-                                            ...(sourceBranch ? [sourceBranch] : []),
-                                            ...(branchValue && branchValue.trim() ? [branchValue.trim()] : []),
-                                            ...(branchSearch.trim() ? [branchSearch.trim()] : [])
-                                        ])
-                                    ].map(name => ({
-                                        value: name,
-                                        label: name === remoteDefaultBranch
-                                            ? `${name} (${t('updateUi.defaultBranchTag', null, '默认')})`
-                                            : name
-                                    }))}
+                                        {
+                                            value: 'stable',
+                                            label: t('updateUi.channelStableOption', null, '正式版 — 仅更新已打 vX.Y.Z 标签的稳定版本（默认）')
+                                        },
+                                        {
+                                            value: 'beta',
+                                            label: t('updateUi.channelBetaOption', null, 'Beta 版 — 随时跟随开发者最新分支提交')
+                                        }
+                                    ]}
                                 />
-                                <Button
-                                    icon={<IconRefresh />}
-                                    loading={loadingBranches}
-                                    disabled={savingSource}
-                                    onClick={fetchBranches}
-                                >
-                                    {t('updateUi.fetchBranches', null, '获取远端分支')}
-                                </Button>
-                            </Space>
+                            </div>
                         </div>
+                        {isBetaChannel && (
+                            <div className="settings-field" style={{ marginTop: 12 }}>
+                                <Text size="small" type="tertiary">{t('updateUi.targetBranchLabel', null, '目标分支（留空 = 跟随仓库默认分支）')}</Text>
+                                <Space style={{ width: '100%' }} wrap>
+                                    <Select
+                                        value={branchValue || undefined}
+                                        onChange={value => {
+                                            setBranchDraft(value || '');
+                                            setBranchSearch('');
+                                            setSourceError(null);
+                                        }}
+                                        onSearch={value => setBranchSearch(String(value || ''))}
+                                        onDropdownVisibleChange={visible => {
+                                            if (visible && remoteBranches.length === 0 && !loadingBranches) {
+                                                fetchBranches();
+                                            }
+                                        }}
+                                        placeholder={t('updateUi.targetBranchPlaceholder', null, '留空跟随默认分支，或选择/输入分支名')}
+                                        filter
+                                        showClear
+                                        loading={loadingBranches}
+                                        disabled={!canManage || savingSource}
+                                        style={{ width: 340, maxWidth: '100%' }}
+                                        optionList={[
+                                            ...new Set([
+                                                ...(remoteBranches || []),
+                                                ...(sourceBranch ? [sourceBranch] : []),
+                                                ...(branchValue && branchValue.trim() ? [branchValue.trim()] : []),
+                                                ...(branchSearch.trim() ? [branchSearch.trim()] : [])
+                                            ])
+                                        ].map(name => ({
+                                            value: name,
+                                            label: name === remoteDefaultBranch
+                                                ? `${name} (${t('updateUi.defaultBranchTag', null, '默认')})`
+                                                : name
+                                        }))}
+                                    />
+                                    <Button
+                                        icon={<IconRefresh aria-hidden="true" />}
+                                        loading={loadingBranches}
+                                        disabled={savingSource}
+                                        onClick={fetchBranches}
+                                    >
+                                        {t('updateUi.fetchBranches', null, '获取远端分支')}
+                                    </Button>
+                                </Space>
+                                <Hint>{t('updateUi.betaChannelHint', null, 'Beta 通道会直接拉取所选分支上的最新开发提交；若后续切回正式版，确认后可回退至最新稳定标签。')}</Hint>
+                            </div>
+                        )}
+                        <label className="settings-field" style={{ marginTop: 12 }}>
+                            <Text size="small" type="tertiary">{t('updateUi.proxyLabel', null, '更新代理（留空 = 跟随系统环境）')}</Text>
+                            <Input
+                                value={proxyValue}
+                                onChange={value => {
+                                    setProxyDraft(value);
+                                    setRemoteBranches([]);
+                                    setSourceError(null);
+                                }}
+                                placeholder={t('updateUi.proxyPlaceholder', null, '例如 http://192.168.1.2:7890 或 socks5://127.0.0.1:1080（虚拟机/WSL 请填宿主机局域网 IP）')}
+                                showClear={canManage}
+                                readOnly={!canManage}
+                                disabled={savingSource}
+                            />
+                        </label>
                         {canManage ? (
                             <>
-                                <Hint>{t('update.sourceRepoHint', null, '留空即使用官方仓库；分支留空即跟随默认分支。')}</Hint>
-                                <Hint>{t('updateUi.sourceSaveBranchHint', null, '保存会修改配置文件中的 update.repo 与 update.branch，下次点击「更新」时自动拉取并切换至该分支。')}</Hint>
+                                <Hint>{t('update.sourceRepoHint', null, '留空即使用官方仓库（支持 HTTPS、镜像加速地址或 git@host:owner/repo.git）；分支留空即跟随默认分支。')}</Hint>
+                                <Hint>{t('updateUi.sourceSaveBranchHint', null, '保存会修改配置文件中的 update.repo、update.branch 与 update.proxy，下次点击「更新」时自动生效（Git 拉取与编译均走该代理）。')}</Hint>
                                 <div>
                                     <Button htmlType="submit" theme="solid" loading={savingSource}
                                         disabled={!sourceChanged || sourceBusy}>
@@ -391,7 +559,7 @@ export default function UpdateSection() {
             )}
 
             <SectionCard title={t('update.remoteTitle', null, '远端版本')}>
-                <ErrorBanner error={actionError} onRetry={canManage && !sourceBusy && !sourceChanged ? update : undefined} />
+                <ErrorBanner error={actionError} onRetry={canManage && !sourceBusy && !sourceChanged && !localStatus?.rollbackPending ? update : undefined} />
                 {!checkResult && !actionError && (
                     <Text type="tertiary">{t('updateUi.versionUnchecked', null, '尚未检查远端版本。')}</Text>
                 )}
@@ -408,8 +576,12 @@ export default function UpdateSection() {
                             <Space wrap spacing={8}>
                                 {checkResult.installed && (
                                     <Tag size="small" color={checkResult.updateAvailable || checkResult.buildPending || needsRestart ? 'amber' : 'green'}>
-                                        {checkResult.branchSwitch
+                                        {checkResult.channelDowngrade
+                                            ? t('updateUi.channelDowngradeTag', { tag: checkResult.targetTag || '—', n: checkResult.ahead || 0 }, `可回退至正式版 ${checkResult.targetTag || ''}（回退 ${checkResult.ahead || 0} 个提交）`)
+                                            : checkResult.branchSwitch
                                             ? t('updateUi.branchSwitchTag', { from: checkResult.branch, to: checkResult.targetBranch }, `切换分支：${checkResult.branch} → ${checkResult.targetBranch}`)
+                                            : checkResult.updateAvailable && checkResult.targetTag
+                                            ? t('updateUi.stableBehindTag', { tag: checkResult.targetTag, n: checkResult.behind }, `发现新正式版 ${checkResult.targetTag}（落后 ${checkResult.behind} 个提交）`)
                                             : checkResult.updateAvailable ? t('update.behindCount', { n: checkResult.behind })
                                             : checkResult.buildPending ? t('updateUi.buildPending')
                                             : needsRestart ? t('update.restartNeeded')
@@ -422,7 +594,7 @@ export default function UpdateSection() {
                                 {checkResult.diverged && <Tag size="small" color="red">{t('updateUi.diverged', null, '本机与远端提交历史已分叉')}</Tag>}
                                 <Text type="tertiary">
                                     {t('update.remoteHead', null, '远端 HEAD')}：<Mono>{shortCommit(checkResult.remoteCommit)}</Mono>
-                                    {checkResult.targetBranch ? `（${checkResult.targetBranch}）` : ''}
+                                    {(checkResult.targetTag || checkResult.targetBranch) ? `（${checkResult.targetTag || checkResult.targetBranch}）` : ''}
                                 </Text>
                             </Space>
                         )}

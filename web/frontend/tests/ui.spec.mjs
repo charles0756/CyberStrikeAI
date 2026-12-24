@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import {
     test, expect, visit, ready, screenshot, label, conversationListFixture,
-    READ_PERMISSIONS, UI_PERMISSIONS, PROJECT, FACT, VULNERABILITY, ASSESSMENT, EMPTY_COVERAGE,
+    READ_PERMISSIONS, UI_PERMISSIONS, PROJECT, FACT, VULNERABILITY, ASSESSMENT, EMPTY_COVERAGE, EMPTY_LEDGER,
     CONVERSATION, STREAM_REPLY, APP_VERSION
 } from './fixtures.mjs';
 
@@ -21,6 +21,7 @@ const PAGE_READS = {
     'asset-overview': ['/api/assets/stats', '/api/assets'],
     'asset-library': ['/api/projects', '/api/assets'],
     'info-collect': [], // No search is triggered just by opening the page.
+    'asm-scan': ['/api/asm/resources', '/api/asm/tasks'],
     vulnerabilities: ['/api/vulnerabilities', '/api/vulnerabilities/filter-options'],
     tasks: ['/api/batch-tasks'],
     workflows: ['/api/workflows', '/api/workflows/runs/pending'],
@@ -164,6 +165,32 @@ test('dashboard: exact populated metrics and anonymous records', async ({ page }
     await expect(main.getByText(/^(部分数据不可用|数据暂不可用)$/)).toHaveCount(0);
 });
 
+test('dashboard: shows filtered totals across pages while capability statistics are pending', async ({ page, mockApi }) => {
+    mockApi.respond('GET', '/api/batch-tasks', (_, url) => ({
+        json: { queues: [{ status: 'running' }], total: url.searchParams.get('status') === 'running' ? 11 : 50 }
+    }));
+    mockApi.respond('GET', '/api/hitl/pending', { json: { items: [{ id: 'pending-1' }], total: 25 } });
+    let release;
+    const waiting = new Promise(resolve => { release = resolve; });
+    mockApi.respond('GET', '/api/knowledge/stats', async () => {
+        await waiting;
+        return { json: { total_items: 42 } };
+    });
+
+    try {
+        await page.goto('/static/app/#/dashboard');
+        await expect(page.getByText('运行中批量队列 11', { exact: true })).toBeVisible();
+        await expect(page.getByRole('button', { name: '25 项审批待处理' })).toBeVisible();
+        await expect(page.getByRole('button', { name: /知识条目/ })).toContainText('…');
+        const queueQuery = new URLSearchParams(mockApi.calls('GET', '/api/batch-tasks').at(-1).query);
+        expect(queueQuery.get('limit')).toBe('1');
+        expect(mockApi.calls('GET', '/api/hitl/pending').some(call => new URLSearchParams(call.query).get('pageSize') === '1')).toBe(true);
+    } finally {
+        release();
+    }
+    await expect(page.getByRole('button', { name: /知识条目/ })).toContainText('42');
+});
+
 test('dashboard: feed cards align above full-width facts that stack on small screens', async ({ page, mockApi }, testInfo) => {
     const vulnerabilities = Array.from({ length: 8 }, (_, index) => ({
         ...VULNERABILITY, id: `fixture-vulnerability-${index}`
@@ -293,6 +320,7 @@ test('navigation: four Semi groups, parent expansion, child selection and collap
     await button(sidebar, label('nav.collapse', '收起菜单')).click();
     await expect(page.locator('.cs-shell')).toHaveClass(/is-collapsed/);
     await expect(version).toBeHidden();
+    await expect(sidebar.locator('.cs-nav-footer button:visible')).toHaveCount(2);
     await expect.poll(async () => (await sidebar.boundingBox()).width).toBeLessThan(wide.width);
     await page.reload();
     await ready(page);
@@ -416,6 +444,8 @@ test('navigation: collapsed submenus fit their labels and center beside the pare
     const mcpMenu = page.locator('.semi-navigation-popover').filter({ has: monitor });
     await mcp.hover();
     await expect(monitor).toBeVisible();
+    // Semi scales the flyout on entry. Read both rectangles at the same scale.
+    await expect(mcpMenu).toHaveCSS('transform', 'none');
     const mcpBox = await mcp.boundingBox();
     await expect.poll(async () => {
         const menu = await mcpMenu.boundingBox();
@@ -433,6 +463,7 @@ test('navigation: collapsed submenus fit their labels and center beside the pare
     const c2Menu = page.locator('.semi-navigation-popover').filter({ has: profiles });
     await c2.hover();
     await expect(c2Menu.getByRole('menuitem')).toHaveCount(6);
+    await expect(c2Menu).toHaveCSS('transform', 'none');
     const c2Box = await c2.boundingBox();
     const c2Center = c2Box.y + c2Box.height / 2;
     await expect.poll(async () => {
@@ -461,7 +492,7 @@ test('theme: menu switches dark/light, actual primary colors, reload preserves p
         ['dark', label('theme.dark', '暗色'), '#81a7ff', 'rgb(129, 167, 255)'],
         ['light', label('theme.light', '浅色'), '#3266e3', 'rgb(50, 102, 227)']
     ]) {
-        await button(page.locator('.cs-header'), current).click();
+        await button(page.locator('.cs-nav-footer'), current).click();
         await page.getByRole('menuitem', { name, exact: true }).click();
         await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
         await expect(page.locator('body')).toHaveAttribute('theme-mode', theme);
@@ -472,7 +503,7 @@ test('theme: menu switches dark/light, actual primary colors, reload preserves p
         await ready(page);
         await expect(page.locator('html')).toHaveAttribute('data-theme-preference', theme);
         await expect(page.locator('body')).toHaveAttribute('theme-mode', theme);
-        await expect(button(page.locator('.cs-header'), name)).toBeVisible();
+        await expect(button(page.locator('.cs-nav-footer'), name)).toBeVisible();
         await screenshot(page, testInfo, `dashboard-${theme}`);
         current = name;
     }
@@ -1176,11 +1207,11 @@ test('deep assessment: detail shows the channel name and counts active time unti
         task: { ...task, status: 'paused', active_seconds: 27, run_started_at: null },
         model_channel_name
     } });
-    await button(main, '刷新').click();
+    await button(main.locator('.cs-page-header'), '刷新').click();
     const pausedElapsed = main.locator('.cs-stat-card').filter({ hasText: '已暂停' }).locator('.cs-stat-detail');
     await expect(pausedElapsed).toHaveText('27 秒');
     await page.clock.setFixedTime(now + 6000);
-    await button(main, '刷新').click();
+    await button(main.locator('.cs-page-header'), '刷新').click();
     await expect(pausedElapsed).toHaveText('27 秒');
     expect(mockApi.writes()).toEqual([]);
 });
@@ -1193,6 +1224,7 @@ test('deep assessment: auto-generated names do not repeat the objective in the h
         mockApi.respond('GET', path, { json: { task: { ...ASSESSMENT, id, name, objective } } });
         mockApi.respond('GET', `${path}/events`, { json: { events: [] } });
         mockApi.respond('GET', `${path}/coverage`, { json: EMPTY_COVERAGE });
+        mockApi.respond('GET', `${path}/ledger`, { json: EMPTY_LEDGER });
         await page.goto(`/static/app/#/deep-assessments?id=${id}`);
         const main = await ready(page);
         await expect(main.locator('.cs-page-title')).toHaveText(name);
@@ -1216,7 +1248,7 @@ test('deep assessment: graph label color follows the theme with the graph open',
     await expect(nodeLabel).toHaveCSS('color', 'rgb(25, 36, 56)');
     const reads = mockApi.calls('GET', `${path}/graph`).length;
 
-    await button(page.locator('.cs-header'), label('theme.system', '跟随系统')).click();
+    await button(page.locator('.cs-nav-footer'), label('theme.system', '跟随系统')).click();
     await page.getByRole('menuitem', { name: label('theme.dark', '暗色'), exact: true }).click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
     await expect(nodeLabel).toHaveCSS('color', 'rgb(232, 237, 246)');

@@ -11,9 +11,10 @@ import {
 } from '../../components/ui';
 import { formatDateTime, formatNumber } from '../../lib/format';
 import {
-    PERM_DELETE, PERM_WRITE, canArchive, canCancel, canContinueStopped, canDeleteTask, canPause,
-    canRestore, canStart, needsReview, statusText, truncateText
+    PERM_DELETE, PERM_WRITE, analyzeTaskStall, canArchive, canCancel, canContinueStopped, canDeleteTask,
+    canPause, canReopen, canRestore, canStart, isActive, isTerminal, needsReview, statusText, truncateText
 } from './labels';
+import { ReopenAssessmentDrawer, RuntimeConfigDrawer } from './RuntimeConfigDrawers';
 import OverviewTab from './OverviewTab';
 import IntentsTab from './IntentsTab';
 import FactsTab from './FactsTab';
@@ -34,7 +35,7 @@ const TABS = [
     { key: 'assets', i18n: 'deepAssessments.attackSurfaceGraph', fallback: '攻击面图', permission: 'asset:read' },
     { key: 'graph', i18n: 'deepAssessments.graph', fallback: '图谱' },
     { key: 'findings', i18n: 'deepAssessments.findings', fallback: '漏洞', permission: 'vulnerability:read' },
-    { key: 'acceptance', i18n: 'deepAssessments.acceptance', fallback: '验收' },
+    { key: 'acceptance', i18n: 'deepAssessments.acceptance.title', fallback: '验收' },
     { key: 'evidence', i18n: 'deepAssessments.evidence', fallback: '证据' },
     { key: 'report', i18n: 'deepAssessments.reportTab', fallback: '报告' }
 ];
@@ -56,19 +57,47 @@ export default function Workbench({ id, tab, criterion, evidencePath, evidenceSt
     const [intentFilter, setIntentFilter] = useState('');
     const [messageMode, setMessageMode] = useState('');
     const [messageText, setMessageText] = useState('');
-    const messageTitle = messageMode === 'answer' ? '答复并继续' : '补充线索或调整方向';
+    const [configOpen, setConfigOpen] = useState(false);
+    const [reopenOpen, setReopenOpen] = useState(false);
+    const messageTitle = messageMode === 'answer'
+        ? t('deepAssessments.answer', null, '答复并继续')
+        : t('deepAssessments.guidance', null, '补充线索或调整方向');
     const lastEventRef = useRef(0);
     const eventsBusyRef = useRef(false);
 
     const canWrite = hasPermission(PERM_WRITE);
     const canDelete = hasPermission(PERM_DELETE);
     const canExecute = hasPermission('agent:execute');
+    const canWriteChat = hasPermission('chat:write');
+    const canWriteProject = hasPermission('project:write');
+    const hasStepChats = Boolean(task?.steps?.some(step => step?.conversation_id || (Array.isArray(step?.conversations) && step.conversations.length > 0)));
+    const canSyncLedgerChats = Boolean(
+        task
+        && !isActive(task)
+        && !needsReview(task)
+        && canWrite
+        && ((hasStepChats && canWriteChat) || (task.project_id && canWriteProject))
+    );
 
     const visibleTabs = useMemo(
         () => TABS.filter(item => !item.permission || hasPermission(item.permission)),
         [hasPermission]
     );
     const activeTab = visibleTabs.some(item => item.key === tab) ? tab : 'overview';
+    const stall = useMemo(
+        () => analyzeTaskStall(task, resource.data?.stall, t),
+        [task, resource.data?.stall, t]
+    );
+    const showStallBanner = Boolean(
+        task
+        && !task.archived
+        && !task.question
+        && !needsReview(task)
+        && (
+            task.status === 'waiting_progress'
+            || (!isActive(task) && !isTerminal(task) && stall?.deadlocked_pending?.length > 0)
+        )
+    );
 
     const loadEvents = useCallback(async (initial = false) => {
         if (!initial && eventsBusyRef.current) return;
@@ -148,7 +177,7 @@ export default function Workbench({ id, tab, criterion, evidencePath, evidenceSt
         if (!task) return;
         const message = messageText.trim();
         if (!message) {
-            toastWarning('请填写补充内容');
+            toastWarning(t('deepAssessments.workbenchPage.messageRequired', null, '请填写补充内容'));
             return;
         }
         setBusy('message');
@@ -159,24 +188,58 @@ export default function Workbench({ id, tab, criterion, evidencePath, evidenceSt
             });
             if (data?.task) resource.setData(previous => ({ ...previous, task: data.task }));
             if (data?.start_error) toastWarning(data.start_error);
-            else toastSuccess(messageMode === 'answer' ? '已答复并继续' : '已提交方向');
+            else toastSuccess(messageMode === 'answer'
+                ? t('deepAssessments.workbenchPage.answered', null, '已答复并继续')
+                : t('deepAssessments.workbenchPage.guidanceSubmitted', null, '已提交方向'));
             setMessageMode('');
             setMessageText('');
             setReloadToken(value => value + 1);
             loadEvents(true);
             resource.reload({ silent: true });
         } catch (error) {
-            toastError(error, '提交失败');
+            toastError(error, t('deepAssessments.workbenchPage.submitFailed', null, '提交失败'));
         } finally {
             setBusy('');
         }
+    };
+
+    const syncLedgerAndArchiveChats = () => {
+        if (!task || !canSyncLedgerChats) return;
+        const hasProject = Boolean(task.project_id && canWriteProject);
+        confirmAction({
+            title: t('deepAssessments.syncLedgerConfirmTitle', null, '同步覆盖账本并归档步骤会话'),
+            content: hasProject
+                ? t('deepAssessments.syncLedgerConfirmContent', null, '将本次测评已排除/未发现的覆盖记录与已关闭假设汇总沉淀至绑定项目的 test/* 账本事实中，并将已结束的步骤会话归档（原始会话与回执证据完整保留）。是否继续？')
+                : t('deepAssessments.syncLedgerArchiveChatsOnlyContent', null, '该测评未绑定项目；将归档本次测评已结束的步骤执行会话（原始会话与回执证据完整保留）。是否继续？'),
+            okText: t('deepAssessments.syncLedgerBtn', null, '同步账本并归档会话'),
+            danger: false,
+            onOk: async () => {
+                setBusy('sync-ledger');
+                try {
+                    const res = await api.post(`/deep-assessments/${id}/sync-ledger`, {
+                        archiveConversations: canWriteChat,
+                        syncLedger: hasProject
+                    });
+                    toastSuccess(t('deepAssessments.syncLedgerSuccess', {
+                        archived: Number(res?.conversations_archived || 0),
+                        created: Number(res?.facts_created || 0),
+                        updated: Number(res?.facts_updated || 0)
+                    }, `已完成：归档会话 ${Number(res?.conversations_archived || 0)} 条，沉淀账本新建 ${Number(res?.facts_created || 0)} / 更新 ${Number(res?.facts_updated || 0)} 条`));
+                    setReloadToken(value => value + 1);
+                } catch (error) {
+                    toastError(error, t('deepAssessments.syncLedgerFailed', null, '同步账本或归档会话失败'));
+                } finally {
+                    setBusy('');
+                }
+            }
+        });
     };
 
     const removeTask = () => {
         if (!task) return;
         confirmAction({
             title: t('deepAssessments.delete', null, '删除'),
-            content: '删除本条测评？关联执行会话仍保留。',
+            content: t('deepAssessments.confirmDelete', null, '删除本条测评？关联执行会话仍保留。'),
             okText: t('deepAssessments.delete', null, '删除'),
             onOk: async () => {
                 try {
@@ -184,7 +247,7 @@ export default function Workbench({ id, tab, criterion, evidencePath, evidenceSt
                     toastSuccess(t('deepAssessments.deleted', null, '已删除'));
                     onDeleted?.();
                 } catch (error) {
-                    toastError(error, '删除失败');
+                    toastError(error, t('deepAssessments.deleteFailed', null, '删除失败'));
                 }
             }
         });
@@ -192,8 +255,8 @@ export default function Workbench({ id, tab, criterion, evidencePath, evidenceSt
 
     const headerExtra = [
         task && canExecute ? <ProgressQuestions key={id} id={id} /> : null,
-        <Button key="back" theme="borderless" onClick={onBack}>返回列表</Button>,
-        <Button key="refresh" icon={<IconRefresh />} onClick={refreshAll} loading={resource.loading && !busy}>刷新</Button>,
+        <Button key="back" theme="borderless" onClick={onBack}>{t('deepAssessments.workbenchPage.backToList', null, '返回列表')}</Button>,
+        <Button key="refresh" icon={<IconRefresh />} onClick={refreshAll} loading={resource.loading && !busy}>{t('deepAssessments.refresh', null, '刷新')}</Button>,
         <Button
             key="start"
             theme="solid"
@@ -223,7 +286,27 @@ export default function Workbench({ id, tab, criterion, evidencePath, evidenceSt
         </Button>,
         canContinueStopped(task) ? (
             <Button key="continue" disabled={!canWrite || !canExecute || Boolean(busy)} loading={busy === 'continue-stopped'} onClick={() => runControl('continue-stopped')}>
-                继续测评
+                {t('deepAssessments.continueStopped', null, '继续测评')}
+            </Button>
+        ) : null,
+        canReopen(task) ? (
+            <Button key="reopen" theme="light" type="primary" disabled={!canWrite || !canExecute || Boolean(busy)} onClick={() => setReopenOpen(true)}>
+                {t('deepAssessments.workbenchPage.reopenAppend', null, '重开并追加目标')}
+            </Button>
+        ) : null,
+        task && !task.archived ? (
+            <Button key="runtime-cfg" disabled={!canWrite || Boolean(busy)} onClick={() => setConfigOpen(true)}>
+                {t('deepAssessments.runtime.open', null, '运行配置')}
+            </Button>
+        ) : null,
+        canSyncLedgerChats ? (
+            <Button
+                key="sync-ledger"
+                disabled={Boolean(busy)}
+                loading={busy === 'sync-ledger'}
+                onClick={syncLedgerAndArchiveChats}
+            >
+                {t('deepAssessments.syncLedgerBtn', null, '同步账本并归档会话')}
             </Button>
         ) : null,
         <Button
@@ -232,7 +315,9 @@ export default function Workbench({ id, tab, criterion, evidencePath, evidenceSt
             loading={busy === 'archive' || busy === 'restore'}
             onClick={() => runControl(task?.archived ? 'restore' : 'archive')}
         >
-            {task?.archived ? '恢复到列表' : '归档'}
+            {task?.archived
+                ? t('deepAssessments.restore', null, '恢复到列表')
+                : t('deepAssessments.archive', null, '归档')}
         </Button>,
         <Button
             key="delete"
@@ -257,11 +342,13 @@ export default function Workbench({ id, tab, criterion, evidencePath, evidenceSt
                     {task ? <StatusTag status={task.status} label={statusText(t, task.status)} /> : null}
                     {task?.archived ? <StatusTag status="archived" label={statusText(t, 'archived')} /> : null}
                     {task && needsReview(task) ? <StatusTag status="needs_review" label={statusText(t, 'needs_review')} /> : null}
-                    {task ? <Text type="tertiary">模型 {resource.data?.model_channel_name || task.model || '系统默认'}</Text> : null}
-                    {task?.role ? <Text type="tertiary">角色 {task.role}</Text> : null}
-                    {task ? <Text type="tertiary">规划轮次 {formatNumber(task.rounds || 0)}</Text> : null}
-                    {task ? <Text type="tertiary">累计 Token {formatNumber(task.tokens_used || 0)}</Text> : null}
-                    {task?.created_at ? <Text type="tertiary">创建于 {formatDateTime(task.created_at)}</Text> : null}
+                    {task ? <Text type="tertiary">{t('deepAssessments.workbenchPage.metaModel', null, '模型')} {resource.data?.model_channel_name || task.model || t('deepAssessments.default', null, '系统默认')}</Text> : null}
+                    {task ? <Text type="tertiary">{t('deepAssessments.workbenchPage.metaConcurrency', null, '并发')} {task.concurrency || 2}</Text> : null}
+                    {task?.proxy_mode ? <Text type="tertiary">{t('deepAssessments.workbenchPage.metaProxy', null, '代理')} {task.proxy_mode}</Text> : null}
+                    {task?.role ? <Text type="tertiary">{t('deepAssessments.role', null, '角色')} {task.role}</Text> : null}
+                    {task ? <Text type="tertiary">{t('deepAssessments.rounds', null, '规划轮次')} {formatNumber(task.rounds || 0)}</Text> : null}
+                    {task ? <Text type="tertiary">{t('deepAssessments.tokens', null, '累计 Token')} {formatNumber(task.tokens_used || 0)}</Text> : null}
+                    {task?.created_at ? <Text type="tertiary">{t('deepAssessments.workbenchPage.createdAt', { time: formatDateTime(task.created_at) }, `创建于 ${formatDateTime(task.created_at)}`)}</Text> : null}
                 </Space>
             </PageHeader>
 
@@ -272,7 +359,7 @@ export default function Workbench({ id, tab, criterion, evidencePath, evidenceSt
                     type="info"
                     bordered
                     closeIcon={null}
-                    description="测评已归档。恢复到列表后才能继续控制、关联资产或补充方向。"
+                    description={t('deepAssessments.workbenchPage.archivedBanner', null, '测评已归档。恢复到列表后才能继续控制、关联资产或补充方向。')}
                 />
             ) : null}
             {task?.status === 'blocked' ? (
@@ -281,9 +368,9 @@ export default function Workbench({ id, tab, criterion, evidencePath, evidenceSt
                     bordered
                     closeIcon={null}
                     className="assessment-banner"
-                    description={task.summary || '测评受阻，请查看运行记录定位原因；排除后可手动继续。'}
+                    description={task.summary || t('deepAssessments.workbenchPage.blockedBanner', null, '测评受阻，请查看运行记录定位原因；排除后可手动继续。')}
                 >
-                    <Button size="small" onClick={() => onTabChange?.('overview')}>查看运行记录</Button>
+                    <Button size="small" onClick={() => onTabChange?.('overview')}>{t('deepAssessments.workbenchPage.viewActivity', null, '查看运行记录')}</Button>
                 </Banner>
             ) : null}
             {task?.question ? (
@@ -292,10 +379,10 @@ export default function Workbench({ id, tab, criterion, evidencePath, evidenceSt
                     bordered
                     closeIcon={null}
                     className="assessment-banner"
-                    description={`执行需要人工确认：${task.question}`}
+                    description={t('deepAssessments.workbenchPage.questionBanner', { question: task.question }, `执行需要人工确认：${task.question}`)}
                 >
                     <Button size="small" theme="solid" type="primary" disabled={!canWrite || !canExecute} onClick={() => { setMessageMode('answer'); setMessageText(''); }}>
-                        答复并继续
+                        {t('deepAssessments.answer', null, '答复并继续')}
                     </Button>
                 </Banner>
             ) : null}
@@ -305,11 +392,58 @@ export default function Workbench({ id, tab, criterion, evidencePath, evidenceSt
                     bordered
                     closeIcon={null}
                     className="assessment-banner"
-                    description={`有结果不明的工具调用待核对（${task.review_count || (task.steps || []).filter(step => ['uncertain', 'cleanup_unconfirmed'].includes(step.status)).length} 项）。核对只更新记录，不会自动执行。`}
+                    description={t('deepAssessments.workbenchPage.reviewBanner', { count: task.review_count || (task.steps || []).filter(step => ['uncertain', 'cleanup_unconfirmed'].includes(step.status)).length }, `有结果不明的工具调用待核对（${task.review_count || (task.steps || []).filter(step => ['uncertain', 'cleanup_unconfirmed'].includes(step.status)).length} 项）。核对只更新记录，不会自动执行。`)}
                 >
                     <Button size="small" onClick={() => { setIntentFilter('uncertain'); onTabChange?.('intents'); }}>
-                        处理待核对
+                        {t('deepAssessments.review', null, '处理待核对')}
                     </Button>
+                </Banner>
+            ) : null}
+            {showStallBanner ? (
+                <Banner
+                    type="warning"
+                    bordered
+                    closeIcon={null}
+                    className="assessment-banner"
+                    description={stall?.summary || task?.summary || t('deepAssessments.workbenchPage.stallBanner', null, '当前暂无可就绪执行的意图，可解除前置阻塞或补充新方向后继续。')}
+                >
+                    <Space wrap>
+                        {stall?.can_auto_resolve && canWrite && canExecute ? (
+                            <Button
+                                size="small"
+                                theme="solid"
+                                type="primary"
+                                loading={busy === 'resolve-deadlock'}
+                                disabled={Boolean(busy)}
+                                onClick={() => runControl('resolve-deadlock')}
+                            >
+                                {t('deepAssessments.workbenchPage.resolveDeadlock', null, '一键解除阻塞并继续')}
+                            </Button>
+                        ) : null}
+                        {canWrite && canExecute ? (
+                            <Button
+                                size="small"
+                                disabled={Boolean(busy)}
+                                onClick={() => { setMessageMode('guidance'); setMessageText(''); }}
+                            >
+                                {t('deepAssessments.workbenchPage.guidance', null, '补充方向')}
+                            </Button>
+                        ) : null}
+                        <Button
+                            size="small"
+                            onClick={() => {
+                                const nextFilter = stall?.deadlocked_pending?.length ? 'pending'
+                                    : stall?.blocked_ids?.length ? 'blocked'
+                                    : stall?.failed_ids?.length ? 'failed'
+                                    : stall?.paused_ids?.length ? 'paused'
+                                    : '';
+                                setIntentFilter(nextFilter);
+                                onTabChange?.('intents');
+                            }}
+                        >
+                            {t('deepAssessments.workbenchPage.viewBlocked', null, '查看受阻意图')}
+                        </Button>
+                    </Space>
                 </Banner>
             ) : null}
 
@@ -343,6 +477,8 @@ export default function Workbench({ id, tab, criterion, evidencePath, evidenceSt
                         archived={Boolean(task.archived)}
                         taskStatus={task.status}
                         revision={task.revision}
+                        steps={task.steps}
+                        canExecute={canExecute}
                         onChanged={() => {
                             setReloadToken(value => value + 1);
                             resource.reload({ silent: true });
@@ -381,7 +517,7 @@ export default function Workbench({ id, tab, criterion, evidencePath, evidenceSt
                 )}
             </Tabs>
 
-            {!task && resource.loading ? <div className="assessment-loading">正在读取测评…</div> : null}
+            {!task && resource.loading ? <div className="assessment-loading">{t('deepAssessments.loading', null, '正在读取测评…')}</div> : null}
 
             <Drawer
                 visible={Boolean(messageMode)}
@@ -394,26 +530,52 @@ export default function Workbench({ id, tab, criterion, evidencePath, evidenceSt
                 maskClosable={busy !== 'message'}
                 footer={(
                     <div className="assessment-form-actions">
-                        <Button onClick={() => setMessageMode('')} disabled={busy === 'message'}>取消</Button>
+                        <Button onClick={() => setMessageMode('')} disabled={busy === 'message'}>{t('common.cancel', null, '取消')}</Button>
                         <Button theme="solid" onClick={submitMessage} loading={busy === 'message'} disabled={busy === 'message'}>
-                            提交
+                            {t('deepAssessments.workbenchPage.submit', null, '提交')}
                         </Button>
                     </div>
                 )}
             >
                 <p className="assessment-hint">
                     {messageMode === 'answer'
-                        ? '答复会保存到人工补充并清除待答复状态，随后自动继续测评。'
-                        : '当前执行账号可以在测评运行时提交补充，下一轮规划会读取。'}
+                        ? t('deepAssessments.workbenchPage.answerHint', null, '答复会保存到人工补充并清除待答复状态，随后自动继续测评。')
+                        : t('deepAssessments.workbenchPage.guidanceHint', null, '当前执行账号可以在测评运行时提交补充，下一轮规划会读取。')}
                 </p>
                 <TextArea
                     value={messageText}
                     onChange={setMessageText}
                     rows={5}
                     maxLength={8000}
-                    placeholder="例如：优先验证登录接口的越权风险，并附上原始请求回执。"
+                    placeholder={t('deepAssessments.workbenchPage.messagePlaceholder', null, '例如：优先验证登录接口的越权风险，并附上原始请求回执。')}
                 />
             </Drawer>
+
+            <RuntimeConfigDrawer
+                visible={configOpen}
+                task={task}
+                onCancel={() => setConfigOpen(false)}
+                onSaved={updated => {
+                    setConfigOpen(false);
+                    if (updated) resource.setData(previous => ({ ...previous, task: updated }));
+                    setReloadToken(value => value + 1);
+                    loadEvents(true);
+                    resource.reload({ silent: true });
+                }}
+            />
+
+            <ReopenAssessmentDrawer
+                visible={reopenOpen}
+                task={task}
+                onCancel={() => setReopenOpen(false)}
+                onSaved={updated => {
+                    setReopenOpen(false);
+                    if (updated) resource.setData(previous => ({ ...previous, task: updated }));
+                    setReloadToken(value => value + 1);
+                    loadEvents(true);
+                    resource.reload({ silent: true });
+                }}
+            />
         </div>
     );
 }

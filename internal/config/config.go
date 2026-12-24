@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -21,6 +22,8 @@ import (
 )
 
 type Config struct {
+	Operations   OperationsConfig      `yaml:"operations,omitempty" json:"operations"`
+	WebSearch    WebSearchConfig       `yaml:"web_search,omitempty" json:"-"`
 	Plugins      PluginsConfig         `yaml:"plugins,omitempty" json:"-"`
 	Proxy        ProxyConfig           `yaml:"proxy,omitempty" json:"proxy"`
 	Version      string                `yaml:"version,omitempty" json:"version,omitempty"` // 前端显示的版本号，如 v1.3.3
@@ -57,13 +60,28 @@ type Config struct {
 	Update       UpdateConfig          `yaml:"update,omitempty" json:"update,omitempty"`
 }
 
-// UpdateConfig 一键更新的更新源（可选）：仓库地址与目标分支。
-// 仓库留空即官方仓库（internal/update.DefaultRepoURL）；分支留空即跟随该仓库的默认分支。
+// UpdateConfig 一键更新的更新源（可选）：仓库地址、更新通道、目标分支与更新代理。
+// 仓库留空即官方仓库（internal/update.DefaultRepoURL）；通道默认 stable（正式版稳定标签），设为 beta 可跟随分支最新开发提交。
 type UpdateConfig struct {
-	// Repo 更新源仓库地址（https/http/ssh/git/file:// 或本机绝对路径）；留空 = 官方仓库。
+	// Repo 更新源仓库地址（https/http/ssh/git/file://、git@host:owner/repo.git 或本机绝对路径）；留空 = 官方仓库。
 	Repo string `yaml:"repo,omitempty" json:"repo,omitempty"`
-	// Branch 目标分支名（如 main、feat/plugin-capability-platform）；留空 = 跟随仓库默认分支。
+	// Channel 更新通道：stable = 正式版（默认，仅跟随 vX.Y.Z 稳定标签）；beta = Beta 版（跟随目标分支最新开发提交）。
+	Channel string `yaml:"channel,omitempty" json:"channel,omitempty"`
+	// Branch 目标分支名（Beta 通道生效，如 main、feat/plugin-capability-platform）；留空 = 跟随仓库默认分支。
 	Branch string `yaml:"branch,omitempty" json:"branch,omitempty"`
+	// Proxy 更新与重编译子进程（git / go build / npm）使用的代理地址（http/https/socks5/socks5h://host:port）；留空 = 跟随系统环境。
+	Proxy string `yaml:"proxy,omitempty" json:"proxy,omitempty"`
+}
+
+// EffectiveChannel 返回生效的更新通道：显式配置优先；若旧配置中指定了 branch 但未写 channel 则按 beta 兼容，其余默认 stable（正式版）。
+func (u UpdateConfig) EffectiveChannel() string {
+	if ch := strings.ToLower(strings.TrimSpace(u.Channel)); ch != "" {
+		return ch
+	}
+	if strings.TrimSpace(u.Branch) != "" {
+		return "beta"
+	}
+	return "stable"
 }
 
 type EnsureLocalConfigResult struct {
@@ -174,7 +192,7 @@ type AgentTuningConfig struct {
 	CodemodeEnable bool `yaml:"codemode_enable" json:"codemode_enable"`
 	// CodemodeMode selects the codemode loadout presentation: "" / "on" (default) / "only".
 	CodemodeMode string `yaml:"codemode_mode,omitempty" json:"codemode_mode,omitempty"`
-	// CodemodeInlineBudget caps estimated tokens of tool declarations in the codemode description; positive values pass through.
+	// CodemodeInlineBudget caps estimated tokens of tool declarations inlined in the codemode section; 0 uses Pi 1.10's default (0 = no inline declarations, look up via api()).
 	CodemodeInlineBudget int `yaml:"codemode_inline_budget,omitempty" json:"codemode_inline_budget,omitempty"`
 	// Plantask adds TaskCreate/Get/Update/List (file-backed under skills dir); requires skills and its configured directory.
 	PlantaskEnable bool `yaml:"plantask_enable,omitempty" json:"plantask_enable,omitempty"`
@@ -416,7 +434,10 @@ type MultiAgentSubConfig struct {
 	BindRole      string   `yaml:"bind_role,omitempty" json:"bind_role,omitempty"` // 可选：关联主配置 roles 中的角色名；未配 role_tools 时沿用该角色的 tools
 	RoleTools     []string `yaml:"role_tools" json:"role_tools"`                   // 与单 Agent 角色工具相同 key；空表示全部工具（bind_role 可补全 tools）
 	MaxIterations int      `yaml:"max_iterations" json:"max_iterations"`
-	Kind          string   `yaml:"kind,omitempty" json:"kind,omitempty"` // 仅 Markdown：kind=orchestrator 表示 Deep 主代理（与 orchestrator.md 二选一约定）
+	Kind          string   `yaml:"kind,omitempty" json:"kind,omitempty"`           // 仅 Markdown：kind=orchestrator 表示主代理（编排配置）
+	Mode          string   `yaml:"mode,omitempty" json:"mode,omitempty"`           // 仅主代理：deep | plan_execute | supervisor
+	SubAgents     []string `yaml:"subagents,omitempty" json:"subagents,omitempty"` // 仅主代理：允许委派的子代理 ID；空表示全部
+	Default       bool     `yaml:"default,omitempty" json:"default,omitempty"`     // 仅主代理：该模式的默认主代理
 }
 
 // MultiAgentPublic 返回给前端的精简信息（不含子代理指令全文）。
@@ -429,7 +450,7 @@ type MultiAgentPublic struct {
 	PlanExecuteLoopMaxIterations          int      `json:"plan_execute_loop_max_iterations"`
 	ModelRetryMaxRetries                  int      `json:"model_retry_max_retries"`
 	ModelRetryMaxBackoffSec               int      `json:"model_retry_max_backoff_sec"`
-	ModelFailoverChannels                 []string `json:"model_failover_channels,omitempty"`
+	ModelFailoverChannels                 []string `json:"model_failover_channels"`
 	ModelFailoverMaxRetries               int      `json:"model_failover_max_retries"`
 	ToolSearchAlwaysVisibleTools          []string `json:"tool_search_always_visible_tools,omitempty"`
 	ToolSearchAlwaysVisibleEffectiveTools []string `json:"tool_search_always_visible_effective_tools,omitempty"`
@@ -470,16 +491,26 @@ func NormalizeMultiAgentOrchestration(s string) string {
 	}
 }
 
-// MultiAgentAPIUpdate 设置页/API 仅更新多代理标量字段；写入 YAML 时不覆盖 sub_agents 等块。
-type MultiAgentAPIUpdate struct {
-	Enabled                      bool      `json:"enabled"`
-	RobotDefaultAgentMode        string    `json:"robot_default_agent_mode,omitempty"`
-	BatchUseMultiAgent           bool      `json:"batch_use_multi_agent"`
-	PlanExecuteLoopMaxIterations *int      `json:"plan_execute_loop_max_iterations,omitempty"`
+// MultiAgentRuntimeAPIUpdate 兼容用户在基础配置 YAML 编辑器中按 config.yaml 层级书写 multi_agent.runtime.*。
+type MultiAgentRuntimeAPIUpdate struct {
 	ModelRetryMaxRetries         *int      `json:"model_retry_max_retries,omitempty"`
 	ModelRetryMaxBackoffSec      *int      `json:"model_retry_max_backoff_sec,omitempty"`
 	ModelFailoverChannels        *[]string `json:"model_failover_channels,omitempty"`
 	ModelFailoverMaxRetries      *int      `json:"model_failover_max_retries,omitempty"`
+	ToolSearchAlwaysVisibleTools *[]string `json:"tool_search_always_visible_tools,omitempty"`
+}
+
+// MultiAgentAPIUpdate 设置页/API 仅更新多代理标量字段；写入 YAML 时不覆盖 sub_agents 等块。
+type MultiAgentAPIUpdate struct {
+	Enabled                      *bool                       `json:"enabled,omitempty"`
+	RobotDefaultAgentMode        *string                     `json:"robot_default_agent_mode,omitempty"`
+	BatchUseMultiAgent           *bool                       `json:"batch_use_multi_agent,omitempty"`
+	PlanExecuteLoopMaxIterations *int                        `json:"plan_execute_loop_max_iterations,omitempty"`
+	ModelRetryMaxRetries         *int                        `json:"model_retry_max_retries,omitempty"`
+	ModelRetryMaxBackoffSec      *int                        `json:"model_retry_max_backoff_sec,omitempty"`
+	ModelFailoverChannels        *[]string                   `json:"model_failover_channels,omitempty"`
+	ModelFailoverMaxRetries      *int                        `json:"model_failover_max_retries,omitempty"`
+	Runtime                      *MultiAgentRuntimeAPIUpdate `json:"runtime,omitempty"`
 	// 指针区分「JSON 未传该字段」与「传空数组要清空」；省略时不应覆盖 YAML 中的常驻工具白名单。
 	ToolSearchAlwaysVisibleTools *[]string `json:"tool_search_always_visible_tools,omitempty"`
 }
@@ -824,14 +855,16 @@ func AIChannelFromOpenAI(id, name string, oa OpenAIConfig) AIChannelConfig {
 		ImageInput:          oa.ImageInput,
 		MaxTotalTokens:      oa.MaxTotalTokens,
 		MaxCompletionTokens: oa.MaxCompletionTokens,
-		Headers:             ExpandHeaderMap(oa.Headers),
-		ContextWindow:       oa.ContextWindow,
-		ContextProfile:      oa.ContextProfile,
-		Reasoning:           oa.Reasoning,
+		// Keep environment references in the persisted channel. ToOpenAIConfig
+		// expands them when resolving the effective runtime configuration.
+		Headers:        maps.Clone(oa.Headers),
+		ContextWindow:  oa.ContextWindow,
+		ContextProfile: oa.ContextProfile,
+		Reasoning:      oa.Reasoning,
 	}
 }
 
-func NormalizeAIChannelID(s string) string {
+func slugAIChannelID(s string) string {
 	id := strings.ToLower(strings.TrimSpace(s))
 	id = strings.ReplaceAll(id, "_", "-")
 	var b strings.Builder
@@ -848,7 +881,11 @@ func NormalizeAIChannelID(s string) string {
 			lastDash = true
 		}
 	}
-	out := strings.Trim(b.String(), "-")
+	return strings.Trim(b.String(), "-")
+}
+
+func NormalizeAIChannelID(s string) string {
+	out := slugAIChannelID(s)
 	if out == "" {
 		return "default"
 	}
@@ -870,19 +907,67 @@ func (c *AIConfig) EnsureDefaultFromOpenAI(openAI OpenAIConfig) {
 }
 
 func (c AIConfig) ResolveChannel(channelID string) (OpenAIConfig, string, bool) {
-	id := NormalizeAIChannelID(channelID)
-	if strings.TrimSpace(channelID) == "" {
-		id = NormalizeAIChannelID(c.DefaultChannel)
+	trimmed := strings.TrimSpace(channelID)
+	if trimmed == "" {
+		id := NormalizeAIChannelID(c.DefaultChannel)
+		if id == "" {
+			id = "default"
+		}
+		if c.Channels != nil {
+			if ch, ok := c.Channels[id]; ok {
+				return ch.ToOpenAIConfig(), id, true
+			}
+			for key, ch := range c.Channels {
+				if slugAIChannelID(key) == id {
+					return ch.ToOpenAIConfig(), key, true
+				}
+			}
+		}
+		return OpenAIConfig{}, id, false
 	}
-	if id == "" {
-		id = "default"
-	}
+
 	if c.Channels != nil {
-		if ch, ok := c.Channels[id]; ok {
-			return ch.ToOpenAIConfig(), id, true
+		if ch, ok := c.Channels[trimmed]; ok {
+			return ch.ToOpenAIConfig(), trimmed, true
+		}
+		for key, ch := range c.Channels {
+			if strings.EqualFold(key, trimmed) {
+				return ch.ToOpenAIConfig(), key, true
+			}
+		}
+		if slug := slugAIChannelID(trimmed); slug != "" {
+			if ch, ok := c.Channels[slug]; ok {
+				return ch.ToOpenAIConfig(), slug, true
+			}
+			for key, ch := range c.Channels {
+				if slugAIChannelID(key) == slug {
+					return ch.ToOpenAIConfig(), key, true
+				}
+			}
+		}
+		// Fallback to unique channel display name so users writing name (e.g. "备用模型")
+		// in model_failover_channels or fallback_models resolve the intended channel
+		// instead of collapsing non-ASCII names into "default".
+		var matchedKey string
+		var matchedCh AIChannelConfig
+		matches := 0
+		for key, ch := range c.Channels {
+			if name := strings.TrimSpace(ch.Name); name != "" && strings.EqualFold(name, trimmed) {
+				matchedKey = key
+				matchedCh = ch
+				matches++
+			}
+		}
+		if matches == 1 {
+			return matchedCh.ToOpenAIConfig(), matchedKey, true
 		}
 	}
-	return OpenAIConfig{}, id, false
+
+	outID := slugAIChannelID(trimmed)
+	if outID == "" {
+		outID = trimmed
+	}
+	return OpenAIConfig{}, outID, false
 }
 
 func (c *Config) ResolveAIChannel(channelID string) (OpenAIConfig, string, bool) {
@@ -892,7 +977,16 @@ func (c *Config) ResolveAIChannel(channelID string) (OpenAIConfig, string, bool)
 	if oa, id, ok := c.AI.ResolveChannel(channelID); ok {
 		return oa, id, true
 	}
-	return c.OpenAI, NormalizeAIChannelID(channelID), strings.TrimSpace(c.OpenAI.Model) != "" || strings.TrimSpace(c.OpenAI.BaseURL) != ""
+	trimmed := strings.TrimSpace(channelID)
+	hasLegacyOpenAI := strings.TrimSpace(c.OpenAI.Model) != "" || strings.TrimSpace(c.OpenAI.BaseURL) != ""
+	if trimmed == "" || (len(c.AI.Channels) == 0 && strings.EqualFold(trimmed, "default")) {
+		return c.OpenAI, NormalizeAIChannelID(channelID), hasLegacyOpenAI
+	}
+	outID := slugAIChannelID(trimmed)
+	if outID == "" {
+		outID = trimmed
+	}
+	return OpenAIConfig{}, outID, false
 }
 
 func (c *Config) ApplyDefaultAIChannel() {
@@ -930,6 +1024,14 @@ func (c OpenAIConfig) IsDeepSeekEndpointOrModel() bool {
 func (c OpenAIConfig) IsDeepSeekOfficialEndpoint() bool {
 	host := normalizedURLHost(c.BaseURL)
 	return host == "api.deepseek.com"
+}
+
+func (c OpenAIConfig) IsOpenRouterEndpoint() bool {
+	if strings.EqualFold(strings.TrimSpace(c.Provider), "openrouter") {
+		return true
+	}
+	host := normalizedURLHost(c.BaseURL)
+	return host == "openrouter.ai" || strings.HasSuffix(host, ".openrouter.ai")
 }
 
 func normalizedURLHost(raw string) string {
@@ -974,13 +1076,13 @@ func (c *Config) NormalizeAIProviderProfiles() {
 // OpenAIReasoningConfig 全局默认与网关 profile（对话页可通过 ChatRequest.reasoning 覆盖，受 AllowClientReasoning 约束）。
 type OpenAIReasoningConfig struct {
 	// Mode: auto（默认）| on | off | default（与 auto 相同）。
-	// off 对已知支持 none 的官方 OpenAI 模型发送 reasoning_effort=none；DeepSeek profile 发送 thinking.type=disabled；其他服务保持省略推理字段。
+	// auto 且未配置 effort 时不附加任何推理字段（沿用服务端默认）；off 按 Pi 原生格式显式关闭（DeepSeek/Qwen/Z.ai/OpenRouter 等，已知支持 none 的官方 OpenAI 模型发送 reasoning_effort=none），其余服务保持省略推理字段。
 	Mode string `yaml:"mode,omitempty" json:"mode,omitempty"`
-	// Effort: low | medium | high | max | xhigh；已知支持 none 的官方 OpenAI 模型另接受 none（等同关闭）。空表示不单独指定强度。
+	// Effort: minimal | low | medium | high | max | xhigh；已知支持 none 的官方 OpenAI 模型另接受 none（等同关闭）。空表示不单独指定强度。
 	Effort string `yaml:"effort,omitempty" json:"effort,omitempty"`
 	// AllowClientReasoning 为 false 时忽略请求体 reasoning；nil 或未设置等同于 true。
 	AllowClientReasoning *bool `yaml:"allow_client_reasoning,omitempty" json:"allow_client_reasoning,omitempty"`
-	// Profile: auto | deepseek_compat | openai_compat | output_config_effort
+	// Profile: auto | deepseek_compat | openai_compat | qwen_compat | qwen_chat_template | chat_template | zai_compat | openrouter | together | string_thinking | output_config_effort
 	Profile string `yaml:"profile,omitempty" json:"profile,omitempty"`
 	// ExtraRequestFields 合并进 Chat Completions 根 JSON（管理员用；与自动字段同名时后者覆盖）。
 	// Mode=off 时移除其中的推理控制字段，保留其他扩展字段，再按提供商与已知模型能力补充显式关闭参数。
@@ -1529,6 +1631,10 @@ type ExternalMCPServerConfig struct {
 	MaxRetries        int `yaml:"max_retries,omitempty" json:"max_retries,omitempty"`               // Streamable HTTP 断线重连次数（默认 5）
 	TerminateDuration int `yaml:"terminate_duration,omitempty" json:"terminate_duration,omitempty"` // stdio 进程优雅关闭等待秒数（默认 5）
 	KeepAlive         int `yaml:"keep_alive,omitempty" json:"keep_alive,omitempty"`                 // 客户端心跳间隔秒数（0 = 禁用）
+	// Protocol 指定连接使用的 MCP 协议版本。留空 = 2025-11-25（先 initialize，兼容旧服务器）；
+	// "2026-07-28" = 先 server/discover 走无状态新协议，失败再回退 initialize。
+	// 旧版 Python MCP（mcp<1.9.4）收到未知请求会无响应，因此新协议需按服务器显式开启。
+	Protocol string `yaml:"protocol,omitempty" json:"protocol,omitempty"`
 
 	// 通用配置
 	Description       string          `yaml:"description,omitempty" json:"description,omitempty"`
@@ -1588,6 +1694,7 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("解析配置文件失败: %w", err)
 	}
+	applyDefaultProjectConfig(data, &cfg)
 	if err := cfg.Proxy.Validate(); err != nil {
 		return nil, err
 	}
@@ -1687,6 +1794,22 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
+func applyDefaultProjectConfig(data []byte, cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	var raw struct {
+		Project *struct {
+			Enabled *bool `yaml:"enabled"`
+		} `yaml:"project"`
+	}
+	if err := yaml.Unmarshal(data, &raw); err == nil {
+		if raw.Project == nil || raw.Project.Enabled == nil {
+			cfg.Project.Enabled = true
+		}
+	}
+}
+
 func validateOpenAIOutputLimits(openAI OpenAIConfig) error {
 	if openAI.MaxCompletionTokens < 0 {
 		return fmt.Errorf("openai.max_completion_tokens 必须为正数")
@@ -1710,26 +1833,38 @@ func ValidateContextSettings(prefix string, window int, profile string) error {
 	return nil
 }
 
-// LoadUpdateRepo 只读 update 段的 repo 字段，不加载也不校验文件其余部分：命令行一键更新
-// 必须与页面用同一个更新源，而配置里其它段落坏掉不该拦住"把源码更新好"这条修复路径。
-// 文件不存在不是错误（未配置 = 官方仓库）；YAML 解析失败则报错，不去猜更新源。
-func LoadUpdateRepo(path string) (string, error) {
+// LoadUpdateConfig 只读 update 段（repo / branch / proxy），不加载也不校验文件其余部分：命令行一键更新
+// 必须与页面用同一套更新源与更新代理，而配置里其它段落坏掉不该拦住"把源码更新好"这条修复路径。
+// 文件不存在不是错误（未配置 = 官方仓库默认分支、无独立代理）；YAML 解析失败则报错，不去猜更新源。
+func LoadUpdateConfig(path string) (UpdateConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", nil
+			return UpdateConfig{}, nil
 		}
-		return "", fmt.Errorf("读取配置文件失败: %w", err)
+		return UpdateConfig{}, fmt.Errorf("读取配置文件失败: %w", err)
 	}
 	var thin struct {
-		Update struct {
-			Repo string `yaml:"repo"`
-		} `yaml:"update"`
+		Update UpdateConfig `yaml:"update"`
 	}
 	if err := yaml.Unmarshal(data, &thin); err != nil {
-		return "", fmt.Errorf("解析配置文件失败: %w", err)
+		return UpdateConfig{}, fmt.Errorf("解析配置文件失败: %w", err)
 	}
-	return strings.TrimSpace(thin.Update.Repo), nil
+	return UpdateConfig{
+		Repo:    strings.TrimSpace(thin.Update.Repo),
+		Channel: strings.ToLower(strings.TrimSpace(thin.Update.Channel)),
+		Branch:  strings.TrimSpace(thin.Update.Branch),
+		Proxy:   strings.TrimSpace(thin.Update.Proxy),
+	}, nil
+}
+
+// LoadUpdateRepo 只读 update 段的 repo 字段；保留给旧调用方使用，行为与 LoadUpdateConfig 一致。
+func LoadUpdateRepo(path string) (string, error) {
+	cfg, err := LoadUpdateConfig(path)
+	if err != nil {
+		return "", err
+	}
+	return cfg.Repo, nil
 }
 
 // FileVersion 读一个配置文件形态 YAML 的顶层 version 字段。仓库里的 config.example.yaml
@@ -2359,13 +2494,13 @@ func Default() *Config {
 		OpenAI: OpenAIConfig{},
 		Agent: AgentConfig{
 			MaxIterations:                      3000, // 默认最大迭代次数（与 multiagent.defaultAgentMaxIterations 一致）
-			ToolTimeoutMinutes:                 10,  // 单次工具执行默认最多 10 分钟，避免异常长时间占用
-			ToolWaitTimeoutSeconds:             60,  // 外部 MCP 工具单轮最多等待 60 秒，超时后返回 execution_id 可继续等待
-			ExternalMCPMaxConcurrentPerServer:  2,   // 单个外部 MCP server 默认最多 2 个工具同时执行
-			ExternalMCPMaxConcurrentTotal:      16,  // 外部 MCP 工具全局默认最多 16 个同时执行
-			ExternalMCPCircuitFailureThreshold: 3,   // 单个 server 连续 3 次失败后临时熔断
-			ExternalMCPCircuitCooldownSeconds:  60,  // 熔断默认冷却 60 秒
-			ShellNoOutputTimeoutSeconds:        300, // execute/exec 无新输出空闲终止（秒）；-1 关闭
+			ToolTimeoutMinutes:                 10,   // 单次工具执行默认最多 10 分钟，避免异常长时间占用
+			ToolWaitTimeoutSeconds:             60,   // 外部 MCP 工具单轮最多等待 60 秒，超时后返回 execution_id 可继续等待
+			ExternalMCPMaxConcurrentPerServer:  2,    // 单个外部 MCP server 默认最多 2 个工具同时执行
+			ExternalMCPMaxConcurrentTotal:      16,   // 外部 MCP 工具全局默认最多 16 个同时执行
+			ExternalMCPCircuitFailureThreshold: 3,    // 单个 server 连续 3 次失败后临时熔断
+			ExternalMCPCircuitCooldownSeconds:  60,   // 熔断默认冷却 60 秒
+			ShellNoOutputTimeoutSeconds:        300,  // execute/exec 无新输出空闲终止（秒）；-1 关闭
 		},
 		Security: SecurityConfig{
 			Tools:    []ToolConfig{}, // 工具配置应该从 config.yaml 或 tools/ 目录加载

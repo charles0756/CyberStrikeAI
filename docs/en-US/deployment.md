@@ -45,7 +45,7 @@ CyberStrikeAI provides a multi-stage `Dockerfile` and `docker-compose.yml` with 
 
 | Flavor | Prebuilt Tag / Build Target | Runtime Contents | Best For |
 | --- | --- | --- | --- |
-| **Slim (default)** | `ghcr.io/sycun/cyberstrikeai:latest` (`--target slim`) | Debian Bookworm Slim + Go server + Node.js 22 (Pi 1.7.0) + Python `venv` + `nmap` / `curl` / `dig` / `nc` / `git` | Fast startup, compact footprint, external MCP servers or Python/HTTP assessments |
+| **Slim (default)** | `ghcr.io/sycun/cyberstrikeai:latest` (`--target slim`) | Debian Bookworm Slim + Go server + Node.js 22 (Pi 1.10.0) + Python `venv` + `nmap` / `curl` / `dig` / `nc` / `git` | Fast startup, compact footprint, external MCP servers or Python/HTTP assessments |
 | **Kali Full Tooling** | `ghcr.io/sycun/cyberstrikeai:kali` (`--target kali`) | Kali Rolling + platform runtime + preinstalled offensive CLI tools (`nmap`, `sqlmap`, `nuclei`, `ffuf`, `gobuster`, `subfinder`, `httpx-toolkit`, `hydra`, `nikto`, `whatweb`, `radare2`, etc.) | Turnkey containerized security testing environment |
 
 ### 1. Start with Docker Compose
@@ -124,6 +124,20 @@ proxy_http_version 1.1;
 proxy_set_header Upgrade $http_upgrade;
 proxy_set_header Connection "upgrade";
 ```
+
+## Backups and recovery
+
+For a consistent backup of the entire installation, stop all writers and copy the configuration, entire data directory, uploads and custom resources together. Use the paths from the running configuration and mounted volumes. Encrypted credentials depend on `secret.key` beside the conversation database. If the deployment uses `CSAI_SECRET_KEY`, retain that version in the secret manager and supply the same value before opening the restored database.
+
+For a live snapshot of an individual database, use the SQLite shell's `.backup` command. Copying the active database and WAL files separately can mix different commits. From an installation using the default paths, create a private directory and verify the snapshot.
+
+```bash
+backup_dir=$(mktemp -d) &&
+sqlite3 -readonly data/conversations.db ".backup '$backup_dir/conversations.db'" &&
+sqlite3 "$backup_dir/conversations.db" 'PRAGMA integrity_check;'
+```
+
+The check should return `ok`. Transfer the verified snapshot to durable backup storage. Take a separate snapshot for a dedicated knowledge database. For a restore drill, use an empty directory, restore the original key and configuration, then open a historical conversation, read an attachment and decrypt a test credential. A backup taken with all writers stopped keeps these files and databases at the same point in time.
 
 ## Upgrading
 

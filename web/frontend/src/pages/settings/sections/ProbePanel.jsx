@@ -5,8 +5,10 @@ import { useEffect, useId, useState } from 'react';
 import { Banner, Button, Collapse, Input, Select, Space, Tag, Typography } from '@douyinfe/semi-ui';
 import { api } from '../../../lib/http';
 import { useT } from '../../../lib/i18n';
-import { modelChannelOptions, selectedModelChannelName } from '../../../lib/model-channel';
+import { modelChannelName, modelChannelOptions, normalizeModelChannelId, selectedModelChannelName } from '../../../lib/model-channel';
 import { ErrorBanner, KeyValueList, SectionCard, confirmAction, toastSuccess } from '../../../components/ui';
+import { channelHeaderErrors, channelHeaderRows, sameHeaderRows } from '../lib/channel-headers';
+import ChannelHeaders from './ChannelHeaders';
 import { Hint } from './common';
 
 const { Text } = Typography;
@@ -77,7 +79,7 @@ function channelValues(channel) {
         context_window: channel.context_window > 0 ? String(channel.context_window) : '',
         max_total_tokens: channel.max_total_tokens || 0,
         max_completion_tokens: channel.max_completion_tokens || 0,
-        headers: channel.headers || undefined
+        headers: channelHeaderRows(channel.headers)
     };
 }
 
@@ -94,15 +96,26 @@ function summarizeTest(t, payload) {
     ];
 }
 
-function summarizeContext(t, payload, fallbackWindow, fallbackSource) {
+function summarizeContext(t, payload, fallbackWindow, fallbackSource, isContextOnly = false) {
     const source = payload.context_source;
     const sourceKey = source?.replace(/^omlx_models_(?=max_model_len|context_length|max_context_length|context_window)/, 'openai_models_');
     const backend = payload.context_backend;
     const fallbackLabel = fallbackSource === 'configured'
         ? t('settingsProbe.windowConfigured', null, '手动配置')
         : t('settingsProbe.windowDefault', null, '默认值');
+    const summaryHead = isContextOnly
+        ? [
+            {
+                label: t('settingsProbe.result', null, '测试结果'),
+                value: payload.context_window
+                    ? <Tag color="green">{t('settingsProbe.contextDetected', null, '已检出窗口')}</Tag>
+                    : <Tag color="amber">{t('settingsProbe.contextUndetected', null, '未检出窗口')}</Tag>
+            },
+            { label: t('settingsBasic.model', null, '模型'), value: payload.model || '—' }
+        ]
+        : summarizeTest(t, payload);
     return [
-        ...summarizeTest(t, payload),
+        ...summaryHead,
         { label: t('settingsProbe.window', null, '上下文窗口'), value: payload.context_window || fallbackWindow || '—' },
         {
             label: t('settingsProbe.backend', null, '模型接口类型'),
@@ -176,12 +189,13 @@ function ProbeOutput({ state, defaultWindow, defaultWindowSource, model, onModel
     if (!payload.success) {
         return <Banner type="danger" bordered closeIcon={null} description={payload.error || t('settingsBasic.testFailed', null, '连接失败')} />;
     }
-    const fallbackWindow = !payload.context_window && !payload.context_runtime_unknown ? defaultWindow : 0;
+    const isContextOnly = key === 'context';
+    const fallbackWindow = !isContextOnly && !payload.context_window && !payload.context_runtime_unknown ? defaultWindow : 0;
     const warnings = (Array.isArray(payload.context_warnings) ? payload.context_warnings : [])
-        .filter(code => !fallbackWindow || code !== 'context_window_unknown');
+        .filter(code => isContextOnly || !fallbackWindow || code !== 'context_window_unknown');
     return (
         <div className="settings-probe-result">
-            <KeyValueList columns={3} items={summarizeContext(t, payload, fallbackWindow, defaultWindowSource)} />
+            <KeyValueList columns={3} items={summarizeContext(t, payload, fallbackWindow, defaultWindowSource, isContextOnly)} />
             {warnings.length > 0 && (
                 <Banner
                     type="warning"
@@ -225,6 +239,12 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
     const [drafts, setDrafts] = useState({});
     const draft = drafts[draftKey] || {};
     const form = { ...baseline, ...draft };
+    const headerErrors = channelHeaderErrors(t, form, baseline);
+    const headersInvalid = headerErrors.some(Boolean);
+    // An explicit empty map clears stored headers, including during a probe.
+    const headers = draft.headers || form.headers.length
+        ? Object.fromEntries(form.headers.map(({ name, value }) => [name, value]))
+        : undefined;
     const [listedDefaults, setListedDefaults] = useState(null);
     const listedModel = listedDefaults && Object.hasOwn(listedDefaults, form.model) ? listedDefaults[form.model] : undefined;
     const sameModelEndpoint = !creating && ['model', 'base_url', 'provider'].every(field => form[field] === baseline[field]);
@@ -250,8 +270,23 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
     const [saveError, setSaveError] = useState(null);
     const [applyPending, setApplyPending] = useState(false);
     const locked = !canWrite || saving || busy === 'list' || busy === 'delete';
+    const visionChannelId = normalizeModelChannelId(config.vision?.channel_id);
+    const savedFailoverList = Array.isArray(config.multi_agent?.model_failover_channels)
+        ? config.multi_agent.model_failover_channels.map(item => String(item || '').trim()).filter(Boolean)
+        : [];
+    const channelInFailover = !legacy && savedFailoverList.some(item => {
+        const lower = item.toLowerCase();
+        if (lower === channelId.toLowerCase() || normalizeModelChannelId(item) === normalizeModelChannelId(channelId)) return true;
+        const chName = String(channels[channelId]?.name || '').trim().toLowerCase();
+        return Boolean(chName && chName === lower);
+    });
     const deleteHint = channelIds.length <= 1 || legacy ? t('settingsProbe.keepOneChannel')
-        : channelId === defaultId ? t('settingsProbe.changeDefaultFirst') : '';
+        : channelId === defaultId ? t('settingsProbe.changeDefaultFirst')
+            : channelInFailover
+                ? t('settingsProbe.failoverChannelInUse', null, '此通道已用于模型故障切换，请先从下方备用模型链中移除')
+                : (visionChannelId && visionChannelId === normalizeModelChannelId(channelId))
+                    ? t('settingsProbe.visionChannelInUse', null, '此通道已用于视觉分析，请先在视觉分析中切换其他通道')
+                    : '';
     const channelOptions = legacy
         ? [{ value: MAIN_CHANNEL, label: t('settingsProbe.mainChannel', null, '主模型通道') }]
         : modelChannelOptions(Object.entries(channels));
@@ -268,7 +303,7 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
         });
     };
     const update = (key, value) => {
-        const listChanged = ['provider', 'base_url', 'api_key', 'context_profile'].includes(key);
+        const listChanged = ['provider', 'base_url', 'api_key', 'headers', 'context_profile'].includes(key);
         if (listChanged) setListedDefaults(null);
         if (state.key !== 'list' || !state.payload?.success || listChanged) {
             setState(EMPTY_PROBE);
@@ -278,7 +313,8 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
             const modelFields = ['model', 'base_url', 'provider'];
             if (modelFields.includes(key) && value !== form[key]) delete next.image_input;
             const baselineValue = key === 'image_input' && !sameModelEndpoint ? '' : baseline[key];
-            if (value === String(baselineValue)) delete next[key];
+            const restored = key === 'headers' ? sameHeaderRows(value, baselineValue) : value === String(baselineValue);
+            if (restored) delete next[key];
             else next[key] = value;
             return { ...current, [draftKey]: next };
         });
@@ -318,7 +354,7 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
     };
 
     const save = async (makeDefault = false) => {
-        if (locked || busy || (!dirty && !makeDefault)) return;
+        if (locked || busy || headersInvalid || (!dirty && !makeDefault)) return;
         setSaveError(null);
         const targetId = creating ? newChannelId.trim() : legacy ? '' : channelId;
         if (creating) {
@@ -343,11 +379,13 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
             return;
         }
         const changes = { ...draft };
+        if (draft.headers) changes.headers = headers;
         for (const [key] of TOKEN_LIMITS) {
             if (Object.hasOwn(changes, key)) changes[key] = numberValue(form[key]);
         }
 
-        if (dirty && needsDefaultWindow && !matchesServerDefault) {
+        const updateWindow = creating || Object.keys(draft).some(key => key !== 'headers');
+        if (updateWindow && needsDefaultWindow && !matchesServerDefault) {
             changes.context_window = DEFAULT_FORM_CONTEXT_WINDOW;
         }
 
@@ -412,7 +450,7 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
     };
 
     const run = async (key, path, body) => {
-        if (locked || busy) return;
+        if (locked || busy || headersInvalid) return;
         setBusy(key);
         if (key === 'list') setListedDefaults(null);
         setState(EMPTY_PROBE);
@@ -445,7 +483,8 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
 
     const probeChannel = {
         channel_id: creating || legacy ? undefined : channelId,
-        credential_scope: creating ? 'new_channel' : legacy ? 'openai' : undefined
+        credential_scope: creating ? 'new_channel' : legacy ? 'openai' : undefined,
+        headers
     };
     const probeBody = () => ({
         provider: form.provider,
@@ -453,12 +492,111 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
         base_url: form.base_url,
         api_key: form.api_key,
         model: form.model,
-        headers: form.headers,
         context_window: probeFallbackWindow || undefined,
         max_total_tokens: numberValue(form.max_total_tokens),
         max_completion_tokens: numberValue(form.max_completion_tokens),
         context_profile: form.context_profile
     });
+
+    // Global Pi model failover chain (multi_agent.runtime.model_failover_channels & model_failover_max_retries).
+    const failoverChannelsLabelId = useId();
+    const failoverMaxRetriesLabelId = useId();
+    const failoverBaselineMaxRetries = String(Math.max(0, Number(config.multi_agent?.model_failover_max_retries) || 0));
+    const [failoverDraftChannels, setFailoverDraftChannels] = useState(null);
+    const [failoverDraftMaxRetries, setFailoverDraftMaxRetries] = useState(null);
+    const [failoverSaving, setFailoverSaving] = useState(false);
+    const [failoverSaveError, setFailoverSaveError] = useState(null);
+    const [failoverApplyPending, setFailoverApplyPending] = useState(false);
+    const savedFailoverSignature = savedFailoverList.join('\n');
+    useEffect(() => {
+        setFailoverDraftChannels(null);
+        setFailoverDraftMaxRetries(null);
+    }, [savedFailoverSignature, failoverBaselineMaxRetries]);
+    const failoverChannelsValue = failoverDraftChannels ?? savedFailoverList;
+    const failoverMaxRetriesValue = failoverDraftMaxRetries ?? failoverBaselineMaxRetries;
+    const failoverDirty = (failoverDraftChannels !== null && failoverDraftChannels.join('\n') !== savedFailoverSignature)
+        || (failoverDraftMaxRetries !== null && failoverDraftMaxRetries !== failoverBaselineMaxRetries);
+    const failoverLocked = !canWrite || failoverSaving;
+    const failoverOptionMap = new Map((legacy ? [] : channelOptions).map(opt => [opt.value, opt]));
+    for (const rawId of failoverChannelsValue) {
+        if (!failoverOptionMap.has(rawId)) {
+            const matched = Object.entries(channels).find(([id, ch]) => (
+                id.toLowerCase() === rawId.toLowerCase()
+                || String(ch?.name || '').trim().toLowerCase() === rawId.toLowerCase()
+            ));
+            failoverOptionMap.set(rawId, {
+                value: rawId,
+                label: matched ? `${modelChannelName(matched[0], matched[1])} (${rawId})` : rawId
+            });
+        }
+    }
+    const failoverSelectOptions = [...failoverOptionMap.values()];
+    const failoverSummary = savedFailoverList.length > 0
+        ? savedFailoverList.map(id => {
+            if (Object.hasOwn(channels, id)) return modelChannelName(id, channels[id]);
+            const byName = Object.entries(channels).find(([k, ch]) => (
+                k.toLowerCase() === id.toLowerCase() || String(ch?.name || '').trim().toLowerCase() === id.toLowerCase()
+            ));
+            return byName ? modelChannelName(byName[0], byName[1]) : id;
+        }).join(' → ')
+        : t('common.disabled', null, '未启用');
+
+    const discardFailoverDraft = () => {
+        setFailoverDraftChannels(null);
+        setFailoverDraftMaxRetries(null);
+        if (!failoverApplyPending) setFailoverSaveError(null);
+    };
+
+    const applyFailover = async message => {
+        try {
+            await api.post('/config/apply');
+            setFailoverApplyPending(false);
+            toastSuccess(message);
+        } catch (error) {
+            setFailoverApplyPending(true);
+            setFailoverSaveError(error);
+        }
+    };
+
+    const saveFailover = async () => {
+        if (failoverLocked || saving || !!busy || !failoverDirty) return;
+        const trimmedMax = String(failoverMaxRetriesValue).trim();
+        if (!/^\d*$/.test(trimmedMax) || !Number.isSafeInteger(Number(trimmedMax || '0'))) {
+            setFailoverSaveError(new Error(t('settingsProbe.invalidLimit', {
+                field: t('settingsBasic.piModelFailoverMaxRetries', null, 'Pi 模型 Failover 最大切换次数')
+            }, '请输入非负整数')));
+            return;
+        }
+        setFailoverSaveError(null);
+        setFailoverSaving(true);
+        try {
+            await api.put('/config', {
+                multi_agent: {
+                    model_failover_channels: failoverChannelsValue,
+                    model_failover_max_retries: Number(trimmedMax || '0')
+                }
+            });
+            setFailoverDraftChannels(null);
+            setFailoverDraftMaxRetries(null);
+            await applyFailover(t('settingsProbe.failoverSaved', null, '备用模型故障切换链已保存'));
+            await reloadConfig({ silent: true });
+        } catch (error) {
+            setFailoverSaveError(error);
+        } finally {
+            setFailoverSaving(false);
+        }
+    };
+
+    const retryFailoverApply = async () => {
+        if (failoverLocked || saving || !!busy || !failoverApplyPending) return;
+        setFailoverSaving(true);
+        setFailoverSaveError(null);
+        try {
+            await applyFailover(t('settings.apply.applySuccess', null, '配置已成功应用'));
+        } finally {
+            setFailoverSaving(false);
+        }
+    };
 
     // Audit model configuration and connection probe (hitl.audit_backend + hitl.audit_model).
     const auditBackendLabelId = useId();
@@ -609,7 +747,7 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
                         </Button>
                     )}
                     {!creating && !legacy && channelId !== defaultId && (
-                        <Button disabled={saving || !!busy} onClick={() => save(true)}>
+                        <Button disabled={saving || !!busy || headersInvalid} onClick={() => save(true)}>
                             {t('settingsBasic.aiChannelSetDefault', null, '设为默认')}
                         </Button>
                     )}
@@ -620,7 +758,7 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
                             </Button>
                         </span>
                     )}
-                    <Button theme="solid" type="primary" loading={saving} disabled={!dirty || !!busy} onClick={() => save()}>
+                    <Button theme="solid" type="primary" loading={saving} disabled={!dirty || !!busy || headersInvalid} onClick={() => save()}>
                         {t('settingsProbe.saveChannel', null, '保存通道')}
                     </Button>
                 </Space>
@@ -692,7 +830,7 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
                     />
                 </label>
                 <div className="settings-field">
-                    <Text id={imageModeLabelId} type="tertiary" size="small">图片输入能力</Text>
+                    <Text id={imageModeLabelId} type="tertiary" size="small">{t('settingsProbe.imageInput')}</Text>
                     <Select
                         value={imageMode || ''}
                         onChange={value => update('image_input', value)}
@@ -702,13 +840,13 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
                             {
                                 value: '',
                                 label: imageDefault === true
-                                    ? '自动识别（支持图片）'
+                                    ? t('settingsProbe.imageAutoYes')
                                     : imageDefault === false
-                                        ? '自动识别（仅文本）'
-                                        : '自动识别'
+                                        ? t('settingsProbe.imageAutoNo')
+                                        : t('settingsProbe.imageAuto')
                             },
-                            { value: 'enabled', label: '启用（该模型原生支持识图）' },
-                            { value: 'disabled', label: '禁用（仅文本 / 走下方独立视觉模型）' }
+                            { value: 'enabled', label: t('settingsProbe.imageNative') },
+                            { value: 'disabled', label: t('settingsProbe.imageOff') }
                         ]}
                         style={{ width: '100%' }}
                     />
@@ -735,6 +873,15 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
                 })}
             </div>
 
+            <ChannelHeaders
+                key={creating ? 'new' : 'saved-' + channelId}
+                rows={form.headers}
+                errors={headerErrors}
+                onChange={rows => update('headers', rows)}
+                canWrite={canWrite}
+                disabled={locked || !!busy}
+            />
+
             {(applyPending || saveError) && (
                 <div className="settings-channel-notices">
                     {applyPending && (
@@ -754,21 +901,21 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
             <Space wrap className="settings-probe-actions">
                 <Button
                     loading={busy === 'test'}
-                    disabled={locked || !!busy}
+                    disabled={locked || !!busy || headersInvalid}
                     onClick={() => run('test', '/config/test-openai', probeBody())}
                 >
                     {t('settingsBasic.test', null, '测试连接')}
                 </Button>
                 <Button
                     loading={busy === 'context'}
-                    disabled={locked || !!busy}
+                    disabled={locked || !!busy || headersInvalid}
                     onClick={() => run('context', '/config/detect-context', probeBody())}
                 >
                     {t('settingsBasic.detectContext', null, '探测上下文窗口')}
                 </Button>
                 <Button
                     loading={busy === 'list'}
-                    disabled={locked || !!busy}
+                    disabled={locked || !!busy || headersInvalid}
                     onClick={() => run('list', '/config/list-models', {
                         context_profile: form.context_profile,
                         provider: form.provider,
@@ -791,12 +938,105 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
             {!imageEnabled && (
                 <div className="settings-image-fallback-tip">
                     <Hint>
-                        当前通道未启用原生图片输入。若所选模型本身不支持识图，可开启下方「视觉分析（analyze_image）」由独立视觉模型代为识别截图与验证码；若模型通过中转接口实际支持识图，可将「图片输入能力」切换为「启用」。
+                        {t('settingsProbe.imageHint')}
                     </Hint>
                 </div>
             )}
 
             <Collapse className="settings-audit-model">
+                <Collapse.Panel itemKey="failover-models" header={(
+                    <Space wrap spacing={8}>
+                        <Text strong>{t('settingsBasic.piModelFailoverChannels', null, '备用模型故障切换链')}</Text>
+                        <Text type="tertiary" size="small">{failoverSummary}</Text>
+                        {failoverDirty && (
+                            <Tag size="small" color="amber">{t('settings.unsaved', null, '有未保存修改')}</Tag>
+                        )}
+                    </Space>
+                )}>
+                    <div className="settings-probe-card">
+                        <Hint>
+                            {t(
+                                'settingsBasic.piModelFailoverChannelsHint',
+                                null,
+                                '当当前模型通道发生配额耗尽、鉴权异常、风控拒答或连续重试失败时，按所选顺序自动切换至备用通道。支持同模型不同 API Key 的多账号容灾。'
+                            )}
+                        </Hint>
+                        <div className="settings-probe-inline">
+                            <div className="settings-field settings-field-wide">
+                                <Text id={failoverChannelsLabelId} type="tertiary" size="small">
+                                    {t('settingsBasic.piModelFailoverChannels', null, 'Pi 模型 Failover 备用通道')}
+                                </Text>
+                                <Select
+                                    multiple
+                                    filter
+                                    value={failoverChannelsValue}
+                                    onChange={values => {
+                                        if (!failoverApplyPending) setFailoverSaveError(null);
+                                        setFailoverDraftChannels(Array.isArray(values) ? values : []);
+                                    }}
+                                    optionList={failoverSelectOptions}
+                                    aria-labelledby={failoverChannelsLabelId}
+                                    placeholder={t('settingsProbe.failoverSelectPlaceholder', null, '按切换优先级依次选择已保存的备用 AI 通道')}
+                                    disabled={failoverLocked || legacy}
+                                    style={{ width: '100%' }}
+                                />
+                            </div>
+                            <label className="settings-field">
+                                <Text id={failoverMaxRetriesLabelId} type="tertiary" size="small">
+                                    {t('settingsBasic.piModelFailoverMaxRetries', null, 'Pi 模型 Failover 最大切换次数')}
+                                </Text>
+                                <Input
+                                    aria-labelledby={failoverMaxRetriesLabelId}
+                                    value={failoverMaxRetriesValue}
+                                    onChange={value => {
+                                        if (!failoverApplyPending) setFailoverSaveError(null);
+                                        setFailoverDraftMaxRetries(value);
+                                    }}
+                                    inputMode="numeric"
+                                    readOnly={failoverLocked}
+                                    placeholder="0"
+                                />
+                            </label>
+                        </div>
+                        <Hint>
+                            {t('settingsBasic.piModelFailoverMaxRetriesHint', null, '0 表示尝试全部已配置备用通道；大于 0 时限制最多切换几个通道。')}
+                        </Hint>
+                        {(failoverApplyPending || failoverSaveError) && (
+                            <div className="settings-channel-notices">
+                                {failoverApplyPending && (
+                                    <Banner type="warning" bordered closeIcon={null} description={(
+                                        <Space wrap>
+                                            {t('settingsProbe.failoverSavedApplyFailed', null, '备用模型配置已保存，但应用失败。')}
+                                            <Button size="small" disabled={failoverLocked || saving || !!busy} onClick={retryFailoverApply}>
+                                                {t('settingsProbe.retryApply', null, '重试应用')}
+                                            </Button>
+                                        </Space>
+                                    )} />
+                                )}
+                                <ErrorBanner error={failoverSaveError} />
+                            </div>
+                        )}
+                        {canWrite && (
+                            <Space wrap>
+                                <Button
+                                    size="small"
+                                    theme="solid"
+                                    type="primary"
+                                    loading={failoverSaving}
+                                    disabled={!failoverDirty || saving || !!busy}
+                                    onClick={saveFailover}
+                                >
+                                    {t('settingsProbe.saveFailover', null, '保存备用通道链')}
+                                </Button>
+                                {failoverDirty && (
+                                    <Button size="small" disabled={failoverSaving} onClick={discardFailoverDraft}>
+                                        {t('toolGuard.reset', null, '撤销修改')}
+                                    </Button>
+                                )}
+                            </Space>
+                        )}
+                    </div>
+                </Collapse.Panel>
                 <Collapse.Panel itemKey="audit-model" header={(
                     <Space wrap spacing={8}>
                         <Text strong>{t('settingsProbe.auditModelTitle', null, '审计模型')}</Text>

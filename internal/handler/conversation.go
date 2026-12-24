@@ -34,6 +34,7 @@ type ConversationHandler struct {
 	audit       *audit.Service
 	taskStopper ConversationTaskStopper
 	taskState   ConversationTaskStateProvider
+	summarizer  ConversationLedgerSummarizer
 }
 
 // SetAudit wires platform audit logging.
@@ -112,7 +113,12 @@ func (h *ConversationHandler) CreateConversation(c *gin.Context) {
 		_ = h.db.AssignResourceToUser(session.UserID, "conversation", conv.ID)
 		if conv.ProjectID != "" {
 			_ = h.db.AssignResourceToUser(session.UserID, "project", conv.ProjectID)
+			if security.SessionHasPermission(c, "asset:write") {
+				_, _ = h.db.SyncProjectPrecipitatedAssets(conv.ProjectID, session.UserID, session.ScopeFor("asset:write") == database.RBACScopeAll)
+			}
 		}
+	} else if conv.ProjectID != "" {
+		_, _ = h.db.SyncProjectPrecipitatedAssets(conv.ProjectID, "", true)
 	}
 
 	c.JSON(http.StatusOK, conv)
@@ -192,6 +198,11 @@ func (h *ConversationHandler) ListConversations(c *gin.Context) {
 	}
 
 	sortBy := strings.TrimSpace(c.Query("sort_by"))
+	archiveMode, archErr := database.ParseConversationArchiveFilter(c.Query("archived"))
+	if archErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": archErr.Error()})
+		return
+	}
 	session, _ := security.CurrentSession(c)
 	grouped := c.Query("group_by_project") == "1"
 
@@ -199,12 +210,12 @@ func (h *ConversationHandler) ListConversations(c *gin.Context) {
 	var groups []database.ConversationProjectGroup
 	var total int
 	var err error
-	conversations, err = h.db.ListConversationsForAccess(limit, offset, search, sortBy, projectID, session.UserID, session.Scope)
+	conversations, err = h.db.ListConversationsForAccess(limit, offset, search, sortBy, projectID, session.UserID, session.Scope, archiveMode)
 	if err == nil {
-		total, err = h.db.CountConversationsForAccess(search, projectID, session.UserID, session.Scope)
+		total, err = h.db.CountConversationsForAccess(search, projectID, session.UserID, session.Scope, archiveMode)
 	}
 	if err == nil && grouped {
-		groups, err = h.db.ListConversationProjectGroups(search, session.UserID, session.Scope)
+		groups, err = h.db.ListConversationProjectGroups(search, session.UserID, session.Scope, archiveMode)
 	}
 	if err != nil {
 		h.logger.Error("获取对话列表失败", zap.Error(err))

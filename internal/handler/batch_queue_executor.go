@@ -178,6 +178,13 @@ func (h *AgentHandler) executeOneBatchSubTask(queueID string, queue *BatchTaskQu
 			return
 		}
 	} else if projectID := strings.TrimSpace(queue.ProjectID); projectID != "" && access.Permissions["asset:read"] {
+		if access.Permissions["asset:write"] {
+			writeScope := access.Scope
+			if value := strings.TrimSpace(access.PermissionScopes["asset:write"]); value != "" {
+				writeScope = value
+			}
+			_, _ = h.db.SyncProjectPrecipitatedAssets(projectID, access.User.ID, writeScope == database.RBACScopeAll)
+		}
 		assetScope := access.Scope
 		if value := strings.TrimSpace(access.PermissionScopes["asset:read"]); value != "" {
 			assetScope = value
@@ -334,6 +341,15 @@ func (h *AgentHandler) executeOneBatchSubTask(queueID string, queue *BatchTaskQu
 		batchOrch = "deep"
 	}
 	if useBatchMulti {
+		if profileID := strings.TrimSpace(queue.AgentProfile); profileID != "" {
+			taskCtx = multiagent.WithAgentProfile(taskCtx, profileID)
+			_ = h.db.SetConversationAgentProfile(conversationID, profileID)
+		}
+		if profileID := multiagent.ResolveAgentProfileID(taskCtx, h.db, conversationID, h.conversationProjectID(conversationID)); profileID != "" {
+			if profile, err := multiagent.LookupAgentProfile(h.agentsMarkdownDir, profileID); err == nil {
+				batchOrch = profile.Mode
+			}
+		}
 		_ = h.db.SetConversationAgentMode(conversationID, batchOrch)
 	} else {
 		_ = h.db.SetConversationAgentMode(conversationID, "single")

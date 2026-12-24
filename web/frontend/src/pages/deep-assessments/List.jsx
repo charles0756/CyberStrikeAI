@@ -1,5 +1,6 @@
 /** 深度测评列表：筛选、进度、新建、删除与进入工作台。 */
 import { useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { Button, Input, Progress, RadioGroup, Select, Space, Typography } from '@douyinfe/semi-ui';
 import { IconDelete, IconPlus, IconRefresh, IconSearch } from '@douyinfe/semi-icons';
 import { api } from '../../lib/http';
@@ -10,30 +11,44 @@ import {
     PageHeader, SectionCard, DataTable, ErrorBanner, StatusTag, confirmAction, toastError, toastSuccess
 } from '../../components/ui';
 import { formatDateTime, formatNumber } from '../../lib/format';
-import { PERM_DELETE, PERM_WRITE, STATUS_LABEL, canDeleteTask, countsProgress, needsReview, statusText } from './labels';
+import { PERM_DELETE, PERM_WRITE, canDeleteTask, countsProgress, needsReview, statusText } from './labels';
 import CreateAssessmentDrawer from './CreateDrawer';
 
 const { Text } = Typography;
 
-const STATUS_OPTIONS = [
-    'draft', 'running', 'paused', 'blocked', 'failed', 'waiting_input', 'waiting_retry',
-    'recovering', 'uncertain', 'cleanup_unconfirmed', 'completed', 'cancelled'
-]
-    .map(value => ({ value, label: STATUS_LABEL[value] }));
+const FILTER_STATUSES = [
+    'draft', 'running', 'paused', 'waiting_progress', 'blocked', 'failed', 'waiting_input', 'waiting_retry',
+    'recovering', 'uncertain', 'cleanup_unconfirmed', 'stopped_no_yield', 'completed', 'cancelled'
+];
 
 export default function AssessmentList({ onOpen }) {
     const t = useT();
     const { hasPermission } = useAuth();
+    const [searchParams, setSearchParams] = useSearchParams();
     const [query, setQuery] = useState('');
     const [status, setStatus] = useState('');
     const [archived, setArchived] = useState(false);
     const [page, setPage] = useState(0);
     const [createOpen, setCreateOpen] = useState(false);
+    const [initialProjectId, setInitialProjectId] = useState('');
     const [summaries, setSummaries] = useState({});
     const debouncedQuery = useDebounced(query, 300);
 
     const canWrite = hasPermission(PERM_WRITE);
     const canDelete = hasPermission(PERM_DELETE);
+
+    useEffect(() => {
+        if (searchParams.get('create') !== '1') return;
+        const requestedProject = searchParams.get('project_id') || '';
+        if (canWrite) {
+            setInitialProjectId(requestedProject);
+            setCreateOpen(true);
+        }
+        const next = new URLSearchParams(searchParams);
+        next.delete('create');
+        next.delete('project_id');
+        setSearchParams(next, { replace: true });
+    }, [canWrite, searchParams, setSearchParams]);
 
     const listQuery = useMemo(() => ({
         q: debouncedQuery,
@@ -83,7 +98,7 @@ export default function AssessmentList({ onOpen }) {
     const removeTask = task => {
         confirmAction({
             title: t('deepAssessments.delete', null, '删除'),
-            content: `删除测评「${task.name || task.id}」？关联执行会话仍保留。`,
+            content: t('deepAssessments.deleteNamed', { name: task.name || task.id }),
             okText: t('deepAssessments.delete', null, '删除'),
             onOk: async () => {
                 try {
@@ -101,7 +116,8 @@ export default function AssessmentList({ onOpen }) {
         {
             title: t('deepAssessments.name', null, '测评名称'),
             dataIndex: 'name',
-            width: 260,
+            width: 240,
+            ellipsis: true,
             render: (value, record) => (
                 <div className="assessment-list-name">
                     <Button theme="borderless" className="assessment-link" onClick={() => onOpen?.(record.id)}>
@@ -126,6 +142,7 @@ export default function AssessmentList({ onOpen }) {
         {
             title: t('deepAssessments.objective', null, '目标'),
             dataIndex: 'summary',
+            ellipsis: true,
             render: (value, record) => {
                 const summary = summaries[`${record.id}:${record.updated_at}`];
                 const text = summary?.objective || value || '—';
@@ -133,7 +150,7 @@ export default function AssessmentList({ onOpen }) {
             }
         },
         {
-            title: '进度',
+            title: t('deepAssessments.progress'),
             width: 190,
             align: 'left',
             render: (_, record) => {
@@ -143,7 +160,7 @@ export default function AssessmentList({ onOpen }) {
                 return (
                     <div className="assessment-progress">
                         <Progress percent={progress.percent} showInfo size="small" strokeWidth={6} />
-                        <Text type="tertiary" size="small">{progress.done} / {progress.total} 意图</Text>
+                        <Text type="tertiary" size="small">{t('deepAssessments.progressCount', { done: progress.done, total: progress.total })}</Text>
                     </div>
                 );
             }
@@ -161,12 +178,12 @@ export default function AssessmentList({ onOpen }) {
             render: value => formatDateTime(value)
         },
         {
-            title: '操作',
+            title: t('common.actions'),
             width: 150,
             render: (_, record) => (
                 <Space spacing={4}>
                     <Button theme="borderless" size="small" onClick={() => onOpen?.(record.id)}>
-                        进入
+                        {t('deepAssessments.open')}
                     </Button>
                     <Button
                         theme="borderless"
@@ -227,7 +244,7 @@ export default function AssessmentList({ onOpen }) {
                     <Select
                         value={status}
                         onChange={value => setStatus(value || '')}
-                        optionList={[{ value: '', label: t('deepAssessments.all', null, '全部状态') }, ...STATUS_OPTIONS]}
+                        optionList={[{ value: '', label: t('deepAssessments.all', null, '全部状态') }, ...FILTER_STATUSES.map(value => ({ value, label: statusText(t, value) }))]}
                         style={{ width: 160 }}
                     />
                 </div>
@@ -237,6 +254,7 @@ export default function AssessmentList({ onOpen }) {
                     rowKey="id"
                     loading={resource.loading}
                     pagination={false}
+                    scroll={{ x: 1220 }}
                     emptyText={t('deepAssessments.empty', null, '暂无测评，先创建一个目标。')}
                 />
                 <div className="assessment-pager">
@@ -244,7 +262,7 @@ export default function AssessmentList({ onOpen }) {
                         <Button size="small" disabled={page === 0} onClick={() => setPage(value => Math.max(0, value - 1))}>
                             {t('deepAssessments.previous', null, '上一页')}
                         </Button>
-                        <Text type="tertiary">第 {page + 1} 页</Text>
+                        <Text type="tertiary">{t('deepAssessments.page', { number: page + 1 })}</Text>
                         <Button size="small" disabled={!resource.data?.has_more} onClick={() => setPage(value => value + 1)}>
                             {t('deepAssessments.next', null, '下一页')}
                         </Button>
@@ -253,9 +271,11 @@ export default function AssessmentList({ onOpen }) {
             </SectionCard>
             <CreateAssessmentDrawer
                 visible={createOpen}
-                onCancel={() => setCreateOpen(false)}
+                initialProjectId={initialProjectId}
+                onCancel={() => { setCreateOpen(false); setInitialProjectId(''); }}
                 onCreated={task => {
                     setCreateOpen(false);
+                    setInitialProjectId('');
                     resource.reload();
                     if (task?.id) onOpen?.(task.id);
                 }}

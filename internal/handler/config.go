@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -26,6 +27,7 @@ import (
 	"cyberstrike-ai/internal/security"
 	"cyberstrike-ai/internal/toolguard"
 	"cyberstrike-ai/internal/typesafe"
+	"cyberstrike-ai/internal/websearch"
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -46,6 +48,9 @@ type SkillsToolRegistrar func() error
 
 // BatchTaskToolRegistrar 批量任务 MCP 工具注册器（ApplyConfig 时重新注册）
 type BatchTaskToolRegistrar func() error
+
+// ASMToolRegistrar ASM MCP 工具注册器（ApplyConfig 时重新注册）
+type ASMToolRegistrar func() error
 
 // C2ToolRegistrar C2 MCP 工具注册器（ApplyConfig 时 ClearTools 之后调用）
 type C2ToolRegistrar func() error
@@ -75,6 +80,8 @@ type RobotRestarter interface {
 
 // ConfigHandler 配置处理器
 type ConfigHandler struct {
+	operations                 *OperationsHandler
+	webSearch                  *websearch.Service
 	configPath                 string
 	config                     *config.Config
 	mcpServer                  *mcp.Server
@@ -87,6 +94,7 @@ type ConfigHandler struct {
 	webshellToolRegistrar      WebshellToolRegistrar      // WebShell 工具注册器（可选）
 	skillsToolRegistrar        SkillsToolRegistrar        // Skills工具注册器（可选）
 	batchTaskToolRegistrar     BatchTaskToolRegistrar     // 批量任务 MCP 工具（可选）
+	asmToolRegistrar           ASMToolRegistrar           // ASM MCP 工具（可选）
 	c2ToolRegistrar            C2ToolRegistrar            // C2 MCP 工具（可选）
 	c2Runtime                  C2Runtime                  // C2 启停（可选）
 	retrieverUpdater           RetrieverUpdater           // 检索器更新器（可选）
@@ -146,7 +154,10 @@ func NewConfigHandler(configPath string, cfg *config.Config, mcpServer *mcp.Serv
 			APIKey:   cfg.Knowledge.Embedding.APIKey,
 		}
 	}
+	search := websearch.New(cfg.WebSearch)
+	search.Register(mcpServer)
 	return &ConfigHandler{
+		webSearch:           search,
 		configPath:          configPath,
 		config:              cfg,
 		mcpServer:           mcpServer,
@@ -192,6 +203,13 @@ func (h *ConfigHandler) SetBatchTaskToolRegistrar(registrar BatchTaskToolRegistr
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.batchTaskToolRegistrar = registrar
+}
+
+// SetASMToolRegistrar 设置 ASM MCP 工具注册器
+func (h *ConfigHandler) SetASMToolRegistrar(registrar ASMToolRegistrar) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.asmToolRegistrar = registrar
 }
 
 // SetC2ToolRegistrar 设置 C2 MCP 工具注册器
@@ -350,6 +368,7 @@ func (h *ConfigHandler) GetConfig(c *gin.Context) {
 	if !effectiveRuntime.ToolSearchIncludeBuiltinsEffective() {
 		builtinAlwaysVisible = []string{builtin.ToolGetToolExecution, builtin.ToolWaitToolExecution, builtin.ToolCancelToolExecution}
 	}
+	failoverChannels := append([]string{}, h.config.MultiAgent.Runtime.ModelFailoverChannels...)
 	multiPub := config.MultiAgentPublic{
 		Enabled:                      h.config.MultiAgent.Enabled,
 		RobotDefaultAgentMode:        config.NormalizeRobotAgentMode(h.config.MultiAgent),
@@ -359,7 +378,7 @@ func (h *ConfigHandler) GetConfig(c *gin.Context) {
 		PlanExecuteLoopMaxIterations: h.config.MultiAgent.PlanExecuteLoopMaxIterations,
 		ModelRetryMaxRetries:         h.config.MultiAgent.Runtime.ModelRetryMaxRetries,
 		ModelRetryMaxBackoffSec:      h.config.MultiAgent.Runtime.ModelRetryMaxBackoffSec,
-		ModelFailoverChannels:        append([]string(nil), h.config.MultiAgent.Runtime.ModelFailoverChannels...),
+		ModelFailoverChannels:        failoverChannels,
 		ModelFailoverMaxRetries:      h.config.MultiAgent.Runtime.ModelFailoverMaxRetries,
 		ToolSearchAlwaysVisibleTools: append([]string(nil), h.config.MultiAgent.Runtime.ToolSearchAlwaysVisibleTools...),
 		ToolSearchAlwaysVisibleEffectiveTools: mergeToolNameLists(
@@ -760,26 +779,26 @@ func (h *ConfigHandler) GetTools(c *gin.Context) {
 
 // UpdateConfigRequest 更新配置请求
 type UpdateConfigRequest struct {
-	Proxy        *config.ProxyConfig         `json:"proxy,omitempty"`
-	AgentRuntime *AgentRuntimeUpdate         `json:"agent_runtime,omitempty"`
-	AI           *config.AIConfig            `json:"ai,omitempty"`
-	AIChannel    *AIChannelUpdate            `json:"ai_channel,omitempty"`
-	OpenAI       *config.OpenAIConfig        `json:"openai,omitempty"`
-	Vision       *config.VisionConfig        `json:"vision,omitempty"`
-	FOFA         *config.FofaConfig          `json:"fofa,omitempty"`
-	ZoomEye      *config.SpaceSearchConfig   `json:"zoomeye,omitempty"`
-	Quake        *config.SpaceSearchConfig   `json:"quake,omitempty"`
-	Shodan       *config.SpaceSearchConfig   `json:"shodan,omitempty"`
-	MCP          *config.MCPConfig           `json:"mcp,omitempty"`
+	Proxy          *config.ProxyConfig         `json:"proxy,omitempty"`
+	AgentRuntime   *AgentRuntimeUpdate         `json:"agent_runtime,omitempty"`
+	AI             *config.AIConfig            `json:"ai,omitempty"`
+	AIChannel      *AIChannelUpdate            `json:"ai_channel,omitempty"`
+	OpenAI         *config.OpenAIConfig        `json:"openai,omitempty"`
+	Vision         *config.VisionConfig        `json:"vision,omitempty"`
+	FOFA           *config.FofaConfig          `json:"fofa,omitempty"`
+	ZoomEye        *config.SpaceSearchConfig   `json:"zoomeye,omitempty"`
+	Quake          *config.SpaceSearchConfig   `json:"quake,omitempty"`
+	Shodan         *config.SpaceSearchConfig   `json:"shodan,omitempty"`
+	MCP            *config.MCPConfig           `json:"mcp,omitempty"`
 	Tools          []ToolEnableStatus          `json:"tools,omitempty"`
 	Agent          *AgentConfigUpdate          `json:"agent,omitempty"`
 	Hitl           *config.HitlConfig          `json:"hitl,omitempty"`
 	HitlAuditModel *HitlAuditModelUpdate       `json:"hitl_audit_model,omitempty"`
 	Knowledge      *config.KnowledgeConfig     `json:"knowledge,omitempty"`
-	Robots       *config.RobotsConfig        `json:"robots,omitempty"`
-	MultiAgent   *config.MultiAgentAPIUpdate `json:"multi_agent,omitempty"`
-	C2           *config.C2APIUpdate         `json:"c2,omitempty"`
-	Storage      *config.StorageConfig       `json:"storage,omitempty"`
+	Robots         *config.RobotsConfig        `json:"robots,omitempty"`
+	MultiAgent     *config.MultiAgentAPIUpdate `json:"multi_agent,omitempty"`
+	C2             *config.C2APIUpdate         `json:"c2,omitempty"`
+	Storage        *config.StorageConfig       `json:"storage,omitempty"`
 }
 
 // AgentConfigUpdate 用于 PATCH /api/config 的 agent 段：仅 JSON 中出现的字段（指针非 nil）覆盖内存配置。
@@ -895,12 +914,14 @@ func (h *ConfigHandler) UpdateConfig(c *gin.Context) {
 	previousProxy := h.config.Proxy
 	previousRuntime := h.config.AgentRuntime
 	previousAI, previousOpenAI := h.config.AI, h.config.OpenAI
+	previousVision := h.config.Vision
 	previousHitl := cloneHitlConfig(h.config.Hitl)
 	saved := false
 	defer func() {
 		if !saved {
 			h.config.Proxy = previousProxy
 			h.config.AgentRuntime = previousRuntime
+			h.config.Vision = previousVision
 			if channelUpdate {
 				h.config.AI, h.config.OpenAI = previousAI, previousOpenAI
 			}
@@ -941,7 +962,7 @@ func (h *ConfigHandler) UpdateConfig(c *gin.Context) {
 		h.config.AgentRuntime = updated
 	}
 
-	// 更新OpenAI配置
+	// 更新OpenAI配置（若同时提交 ai 与 openai，以多通道 ai 及 ai.default_channel 为准，防止旧 openai 覆盖新切换的默认通道）
 	if req.AI != nil {
 		h.config.AI = *req.AI
 		h.config.ApplyDefaultAIChannel()
@@ -949,12 +970,15 @@ func (h *ConfigHandler) UpdateConfig(c *gin.Context) {
 			zap.String("default_channel", h.config.AI.DefaultChannel),
 			zap.Int("channels", len(h.config.AI.Channels)),
 		)
-	}
-	if req.OpenAI != nil {
+	} else if req.OpenAI != nil {
 		h.config.OpenAI = *req.OpenAI
 		h.config.AI.EnsureDefaultFromOpenAI(h.config.OpenAI)
 		if def := config.NormalizeAIChannelID(h.config.AI.DefaultChannel); def != "" {
-			h.config.AI.Channels[def] = config.AIChannelFromOpenAI(def, "Default", h.config.OpenAI)
+			name := "Default"
+			if prev, ok := h.config.AI.Channels[def]; ok && strings.TrimSpace(prev.Name) != "" {
+				name = prev.Name
+			}
+			h.config.AI.Channels[def] = config.AIChannelFromOpenAI(def, name, h.config.OpenAI)
 		}
 		h.logger.Info("更新OpenAI配置",
 			zap.String("base_url", h.config.OpenAI.BaseURL),
@@ -963,14 +987,29 @@ func (h *ConfigHandler) UpdateConfig(c *gin.Context) {
 	}
 
 	if req.Vision != nil {
-		if req.Vision.Enabled && strings.TrimSpace(req.Vision.Model) == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "启用视觉分析时请填写视觉模型名称"})
+		rawChannelID := strings.TrimSpace(req.Vision.ChannelID)
+		if rawChannelID != "" {
+			normID := config.NormalizeAIChannelID(rawChannelID)
+			if _, ok := h.config.AI.Channels[normID]; !ok {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "视觉分析所选模型通道不存在，请刷新配置后重新选择"})
+				return
+			}
+			req.Vision.ChannelID = normID
+		} else {
+			req.Vision.ChannelID = ""
+		}
+		candidate := *h.config
+		candidate.Vision = *req.Vision
+		effVision, ok := candidate.VisionOpenAIConfig()
+		if req.Vision.Enabled && (!ok || strings.TrimSpace(effVision.Model) == "") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "启用视觉分析时请填写视觉模型名称，或选择已配置模型的 AI 通道"})
 			return
 		}
 		h.config.Vision = *req.Vision
 		h.logger.Info("更新 Vision 配置",
 			zap.Bool("enabled", h.config.Vision.Enabled),
-			zap.String("model", h.config.Vision.Model),
+			zap.String("channel_id", h.config.Vision.ChannelID),
+			zap.String("model", effVision.Model),
 		)
 	}
 
@@ -1182,45 +1221,74 @@ func (h *ConfigHandler) UpdateConfig(c *gin.Context) {
 		h.logger.Info("更新C2配置", zap.Bool("enabled", v))
 	}
 
-	// 多代理标量（sub_agents 等仍由 config.yaml 维护）
+	// 多代理标量（sub_agents 等仍由 config.yaml 维护；指针字段按需增量更新，省略时保留现有值）
 	if req.MultiAgent != nil {
-		h.config.MultiAgent.Enabled = req.MultiAgent.Enabled
-		h.config.MultiAgent.BatchUseMultiAgent = req.MultiAgent.BatchUseMultiAgent
-		if mode := strings.TrimSpace(req.MultiAgent.RobotDefaultAgentMode); mode != "" {
-			h.config.MultiAgent.RobotDefaultAgentMode = mode
-		} else {
-			h.config.MultiAgent.RobotDefaultAgentMode = "single"
+		if req.MultiAgent.Enabled != nil {
+			h.config.MultiAgent.Enabled = *req.MultiAgent.Enabled
+		}
+		if req.MultiAgent.BatchUseMultiAgent != nil {
+			h.config.MultiAgent.BatchUseMultiAgent = *req.MultiAgent.BatchUseMultiAgent
+		}
+		if req.MultiAgent.RobotDefaultAgentMode != nil {
+			if mode := strings.TrimSpace(*req.MultiAgent.RobotDefaultAgentMode); mode != "" {
+				h.config.MultiAgent.RobotDefaultAgentMode = mode
+			} else {
+				h.config.MultiAgent.RobotDefaultAgentMode = "single"
+			}
 		}
 		if req.MultiAgent.PlanExecuteLoopMaxIterations != nil {
 			h.config.MultiAgent.PlanExecuteLoopMaxIterations = *req.MultiAgent.PlanExecuteLoopMaxIterations
 		}
 
-		if req.MultiAgent.ModelRetryMaxRetries != nil {
-			v := *req.MultiAgent.ModelRetryMaxRetries
+		modelRetryMaxRetries := req.MultiAgent.ModelRetryMaxRetries
+		modelRetryMaxBackoffSec := req.MultiAgent.ModelRetryMaxBackoffSec
+		modelFailoverChannels := req.MultiAgent.ModelFailoverChannels
+		modelFailoverMaxRetries := req.MultiAgent.ModelFailoverMaxRetries
+		toolSearchAlwaysVisibleTools := req.MultiAgent.ToolSearchAlwaysVisibleTools
+		if rt := req.MultiAgent.Runtime; rt != nil {
+			if rt.ModelRetryMaxRetries != nil {
+				modelRetryMaxRetries = rt.ModelRetryMaxRetries
+			}
+			if rt.ModelRetryMaxBackoffSec != nil {
+				modelRetryMaxBackoffSec = rt.ModelRetryMaxBackoffSec
+			}
+			if rt.ModelFailoverChannels != nil {
+				modelFailoverChannels = rt.ModelFailoverChannels
+			}
+			if rt.ModelFailoverMaxRetries != nil {
+				modelFailoverMaxRetries = rt.ModelFailoverMaxRetries
+			}
+			if rt.ToolSearchAlwaysVisibleTools != nil {
+				toolSearchAlwaysVisibleTools = rt.ToolSearchAlwaysVisibleTools
+			}
+		}
+
+		if modelRetryMaxRetries != nil {
+			v := *modelRetryMaxRetries
 			if v < 0 {
 				v = 0
 			}
 			h.config.MultiAgent.Runtime.ModelRetryMaxRetries = v
 		}
-		if req.MultiAgent.ModelRetryMaxBackoffSec != nil {
-			v := *req.MultiAgent.ModelRetryMaxBackoffSec
+		if modelRetryMaxBackoffSec != nil {
+			v := *modelRetryMaxBackoffSec
 			if v < 0 {
 				v = 0
 			}
 			h.config.MultiAgent.Runtime.ModelRetryMaxBackoffSec = v
 		}
-		if req.MultiAgent.ModelFailoverChannels != nil {
-			h.config.MultiAgent.Runtime.ModelFailoverChannels = dedupeTrimmedStringList(*req.MultiAgent.ModelFailoverChannels)
+		if modelFailoverChannels != nil {
+			h.config.MultiAgent.Runtime.ModelFailoverChannels = dedupeTrimmedStringList(*modelFailoverChannels)
 		}
-		if req.MultiAgent.ModelFailoverMaxRetries != nil {
-			v := *req.MultiAgent.ModelFailoverMaxRetries
+		if modelFailoverMaxRetries != nil {
+			v := *modelFailoverMaxRetries
 			if v < 0 {
 				v = 0
 			}
 			h.config.MultiAgent.Runtime.ModelFailoverMaxRetries = v
 		}
-		if req.MultiAgent.ToolSearchAlwaysVisibleTools != nil {
-			h.config.MultiAgent.Runtime.ToolSearchAlwaysVisibleTools = dedupeToolNameList(*req.MultiAgent.ToolSearchAlwaysVisibleTools)
+		if toolSearchAlwaysVisibleTools != nil {
+			h.config.MultiAgent.Runtime.ToolSearchAlwaysVisibleTools = dedupeToolNameList(*toolSearchAlwaysVisibleTools)
 		}
 		h.logger.Info("更新多代理配置",
 			zap.Bool("enabled", h.config.MultiAgent.Enabled),
@@ -1391,11 +1459,15 @@ func probeModelContext(ctx context.Context, provider, baseURL, apiKey, model str
 	if llm.IsClaudeProvider(provider) {
 		return modelmeta.ContextInfo{}
 	}
+	sessionID := openai.SessionIDFromContext(ctx)
+	if sessionID == "" {
+		sessionID = openai.ProbeSessionID(baseURL, "connect-test")
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	return modelmeta.DetectContext(probeCtx, baseURL, model, apiKey, &http.Client{
 		Timeout:       5 * time.Second,
-		Transport:     contextProbeTransport{headers: headers},
+		Transport:     contextProbeTransport{headers: headers, sessionID: sessionID},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	})
 }
@@ -1519,8 +1591,25 @@ func (h *ConfigHandler) DetectContext(c *gin.Context) {
 		baseURL = "https://api.openai.com/v1"
 	}
 	info := probeModelContext(c.Request.Context(), req.Provider, baseURL, req.APIKey, req.Model, resolvedHeaders)
+	if info.ProbeFailed {
+		errMsg := "未能访问模型元数据接口，无法自动检测上下文窗口，请检查服务状态、Base URL 或手动填写"
+		if info.ProbeStatus > 0 {
+			errMsg = fmt.Sprintf("模型元数据接口返回 HTTP %d，无法自动检测上下文窗口，请检查服务状态或手动填写", info.ProbeStatus)
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"success":     false,
+			"model":       req.Model,
+			"error":       errMsg,
+			"status_code": info.ProbeStatus,
+		})
+		return
+	}
 	resp := gin.H{"success": true, "model": req.Model}
 	addModelContextToResponseWithConfigured(resp, info, req.ContextWindow, req.MaxTotalTokens, req.MaxCompletionTokens, req.ContextProfile)
+	if info.ContextWindow <= 0 && !info.RuntimeUnknown {
+		warnings, _ := resp["context_warnings"].([]string)
+		resp["context_warnings"] = dedupeContextWarnings(append([]string{modelmeta.WarningContextUnknown}, warnings...))
+	}
 	c.JSON(http.StatusOK, resp)
 }
 
@@ -1570,8 +1659,9 @@ func (h *ConfigHandler) testOpenAI(c *gin.Context, req TestOpenAIRequest) {
 
 	// Identify local servers before the completion so the first connection
 	// test already uses the output-limit field supported by that backend.
+	probeCtx := openai.WithSessionID(c.Request.Context(), openai.ProbeSessionID(baseURL, "connect-test"))
 	metadata := gin.H{}
-	addModelContextToResponseWithConfigured(metadata, probeModelContext(c.Request.Context(), req.Provider, baseURL, req.APIKey, req.Model, resolvedHeaders), req.ContextWindow, req.MaxTotalTokens, req.MaxCompletionTokens, req.ContextProfile)
+	addModelContextToResponseWithConfigured(metadata, probeModelContext(probeCtx, req.Provider, baseURL, req.APIKey, req.Model, resolvedHeaders), req.ContextWindow, req.MaxTotalTokens, req.MaxCompletionTokens, req.ContextProfile)
 	detectedProfile, _ := metadata["context_profile"].(string)
 	maxTokensField := (config.OpenAIConfig{ContextProfile: detectedProfile}).OutputLimitField()
 	payload := map[string]interface{}{
@@ -1592,22 +1682,32 @@ func (h *ConfigHandler) testOpenAI(c *gin.Context, req TestOpenAIRequest) {
 	}
 	client := openai.NewClient(tmpCfg, nil, h.logger)
 
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(probeCtx, 30*time.Second)
 	defer cancel()
-	// 连接测试没有真实对话上下文，用一个明确的探测值填充 %session_id%，
-	// 这样带会话占位符的渠道也能在测试时把自定义头真实发出去。
-	ctx = openai.WithSessionID(ctx, "connect-test")
 
 	start := time.Now()
 
 	var chatResp struct {
-		ID      string `json:"id"`
-		Object  string `json:"object"`
-		Model   string `json:"model"`
+		ID     string `json:"id"`
+		Object string `json:"object"`
+		Model  string `json:"model"`
+		Error  *struct {
+			Message string `json:"message"`
+		} `json:"error"`
 		Choices []struct {
-			Message struct {
-				Role    string `json:"role"`
-				Content string `json:"content"`
+			FinishReason       string `json:"finish_reason"`
+			NativeFinishReason string `json:"native_finish_reason"`
+			Error              *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+			Message *struct {
+				Role             string          `json:"role"`
+				Content          json.RawMessage `json:"content"`
+				Refusal          string          `json:"refusal"`
+				ReasoningContent string          `json:"reasoning_content"`
+				Reasoning        string          `json:"reasoning"`
+				ReasoningDetails json.RawMessage `json:"reasoning_details"`
+				ToolCalls        json.RawMessage `json:"tool_calls"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
@@ -1630,7 +1730,32 @@ func (h *ConfigHandler) testOpenAI(c *gin.Context, req TestOpenAIRequest) {
 		return
 	}
 
-	// 严格校验：必须包含 choices 且有 assistant 回复
+	// A gateway can send HTTP 200 before generation fails.
+	if chatResp.Error != nil {
+		message := strings.TrimSpace(chatResp.Error.Message)
+		if message == "" {
+			message = "The provider returned an error without a message."
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"error":   fmt.Sprintf("Model %q: %s", req.Model, client.RedactDiagnostic(ctx, message)),
+		})
+		return
+	}
+	for _, choice := range chatResp.Choices {
+		if choice.Error != nil {
+			message := strings.TrimSpace(choice.Error.Message)
+			if message == "" {
+				message = "The provider returned an error without a message."
+			}
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"error":   fmt.Sprintf("Model %q: %s", req.Model, client.RedactDiagnostic(ctx, message)),
+			})
+			return
+		}
+	}
+
 	if len(chatResp.Choices) == 0 {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
@@ -1642,6 +1767,49 @@ func (h *ConfigHandler) testOpenAI(c *gin.Context, req TestOpenAIRequest) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"error":   "API 响应格式不符合预期，请检查 Base URL 是否正确",
+		})
+		return
+	}
+	first := chatResp.Choices[0]
+	finishReason := strings.ToLower(strings.TrimSpace(first.FinishReason))
+	nativeReason := strings.ToLower(strings.TrimSpace(first.NativeFinishReason))
+	if finishReason == "error" || finishReason == "network_error" || nativeReason == "error" || nativeReason == "malformed_response" {
+		reason := strings.TrimSpace(first.FinishReason)
+		if reason == "" {
+			reason = strings.TrimSpace(first.NativeFinishReason)
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"error":   fmt.Sprintf("Model %q: generation failed (finish_reason=%s)", req.Model, client.RedactDiagnostic(ctx, reason)),
+		})
+		return
+	}
+	msg := first.Message
+	hasMessageFields := msg != nil && (strings.TrimSpace(msg.Role) != "" ||
+		(len(msg.Content) > 0 && string(msg.Content) != "null") ||
+		strings.TrimSpace(msg.Refusal) != "" ||
+		strings.TrimSpace(msg.ReasoningContent) != "" ||
+		strings.TrimSpace(msg.Reasoning) != "" ||
+		(len(msg.ReasoningDetails) > 0 && string(msg.ReasoningDetails) != "null") ||
+		(len(msg.ToolCalls) > 0 && string(msg.ToolCalls) != "null"))
+	if !hasMessageFields {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"error":   "API 响应缺少有效的 choices[0].message 字段，请检查 Base URL 或服务商兼容性",
+		})
+		return
+	}
+	refusal := strings.TrimSpace(msg.Refusal)
+	if finishReason == "content_filter" || nativeReason == "content_filter" || refusal != "" {
+		detail := refusal
+		if detail == "" {
+			detail = "finish_reason=content_filter"
+		} else if finishReason == "content_filter" || nativeReason == "content_filter" {
+			detail = "content_filter: " + detail
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"error":   fmt.Sprintf("Model %q: %s", req.Model, client.RedactDiagnostic(ctx, detail)),
 		})
 		return
 	}
@@ -1720,14 +1888,7 @@ func (h *ConfigHandler) testTypeSafe(c *gin.Context, req TestTypeSafeRequest) {
 }
 
 // ListModelsRequest 获取模型列表请求（OpenAI 兼容 GET /models）。
-type ListModelsRequest struct {
-	ContextProfile  string `json:"context_profile,omitempty"`
-	CredentialScope string `json:"credential_scope,omitempty"`
-	ChannelID       string `json:"channel_id,omitempty"`
-	Provider        string `json:"provider"`
-	BaseURL         string `json:"base_url"`
-	APIKey          string `json:"api_key"`
-}
+type ListModelsRequest = TestOpenAIRequest
 
 // ListModels 代理调用上游 GET /models，返回可用模型 id 列表。
 func (h *ConfigHandler) ListModels(c *gin.Context) {
@@ -1766,16 +1927,24 @@ func (h *ConfigHandler) ListModels(c *gin.Context) {
 		baseURL = "https://api.openai.com/v1"
 	}
 
+	headers, err := h.listModelHeaders(req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	tmpCfg := &config.OpenAIConfig{
 		Provider: provider,
 		BaseURL:  baseURL,
 		APIKey:   strings.TrimSpace(req.APIKey),
+		Headers:  headers,
 	}
 	client := openai.NewClient(tmpCfg, nil, h.logger)
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
 
+	ctx = openai.WithSessionID(ctx, openai.ProbeSessionID(baseURL, "connect-test"))
 	models, err := client.ListModels(ctx)
 	if err != nil {
 		if apiErr, ok := err.(*openai.APIError); ok {
@@ -1816,26 +1985,94 @@ func (h *ConfigHandler) ListModels(c *gin.Context) {
 	})
 }
 
-// TestVisionRequest 测试 Vision 模型连接；vision.api_key/base_url 留空时可传 openai 段作回退。
+// TestVisionRequest 测试 Vision 模型连接与图片识别能力；支持直接复用任意已配置 AI 通道或使用独立覆盖参数。
 type TestVisionRequest struct {
 	ChannelID string              `json:"channel_id,omitempty"`
 	Vision    config.VisionConfig `json:"vision"`
 	OpenAI    config.OpenAIConfig `json:"openai,omitempty"`
 }
 
-// TestVision 测试视觉模型 API 连接（最小 chat completion）。
+// TestVision 测试视觉模型图片识别能力（发送合成验证码图片并校验读取结果）。
 func (h *ConfigHandler) TestVision(c *gin.Context) {
 	var req TestVisionRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的请求参数: " + err.Error()})
 		return
 	}
-	mainKey, mainErr := h.resolveProbeSecret(req.OpenAI.APIKey, req.ChannelID, req.OpenAI.BaseURL, "openai")
-	if mainErr != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": mainErr.Error()})
-		return
+	selectedChannelID := strings.TrimSpace(req.Vision.ChannelID)
+	if selectedChannelID == "" {
+		selectedChannelID = strings.TrimSpace(req.ChannelID)
 	}
-	req.OpenAI.APIKey = mainKey
+
+	var storedBase config.OpenAIConfig
+	var runtime config.AgentRuntimeConfig
+	h.mu.RLock()
+	if h.config != nil {
+		runtime = h.config.AgentRuntime
+		switch {
+		case strings.TrimSpace(req.Vision.ChannelID) != "":
+			ch, _, ok := h.config.AI.ResolveChannel(req.Vision.ChannelID)
+			if !ok {
+				h.mu.RUnlock()
+				c.JSON(http.StatusBadRequest, gin.H{"error": "视觉分析所选模型通道不存在，请刷新配置后重新选择"})
+				return
+			}
+			storedBase = ch
+		case strings.TrimSpace(req.ChannelID) != "":
+			ch, _, ok := h.config.AI.ResolveChannel(req.ChannelID)
+			if !ok {
+				h.mu.RUnlock()
+				c.JSON(http.StatusBadRequest, gin.H{"error": "通道已不存在，请刷新配置后重试"})
+				return
+			}
+			storedBase = ch
+		default:
+			storedBase, _, _ = h.config.ResolveAIChannel("")
+		}
+	}
+	h.mu.RUnlock()
+
+	base := storedBase
+	hasOpenAIOverride := strings.TrimSpace(req.OpenAI.Provider) != "" ||
+		strings.TrimSpace(req.OpenAI.BaseURL) != "" ||
+		strings.TrimSpace(req.OpenAI.APIKey) != "" ||
+		strings.TrimSpace(req.OpenAI.Model) != ""
+	if hasOpenAIOverride {
+		mainKey, mainErr := h.resolveProbeSecret(req.OpenAI.APIKey, selectedChannelID, req.OpenAI.BaseURL, "openai")
+		if mainErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": mainErr.Error()})
+			return
+		}
+		req.OpenAI.APIKey = mainKey
+		effProvider := req.OpenAI.Provider
+		if strings.TrimSpace(effProvider) == "" {
+			effProvider = storedBase.Provider
+		}
+		effURL := req.OpenAI.BaseURL
+		if strings.TrimSpace(effURL) == "" {
+			effURL = storedBase.BaseURL
+		}
+		effKey := req.OpenAI.APIKey
+		if strings.TrimSpace(effKey) == "" {
+			effKey = storedBase.APIKey
+		}
+		if !sameChannelHeaderIdentity(effProvider, effURL, effKey, storedBase.Provider, storedBase.BaseURL, storedBase.APIKey) {
+			base.Headers = nil
+		}
+		if strings.TrimSpace(req.OpenAI.Provider) != "" {
+			base.Provider = strings.TrimSpace(req.OpenAI.Provider)
+		}
+		if strings.TrimSpace(req.OpenAI.BaseURL) != "" {
+			base.BaseURL = strings.TrimSpace(req.OpenAI.BaseURL)
+		}
+		if strings.TrimSpace(req.OpenAI.APIKey) != "" {
+			base.APIKey = strings.TrimSpace(req.OpenAI.APIKey)
+		}
+		if strings.TrimSpace(req.OpenAI.Model) != "" {
+			base.Model = strings.TrimSpace(req.OpenAI.Model)
+		}
+	}
+
 	h.mu.RLock()
 	restoreErr := restoreConfigRequestSecrets(&req, h.config)
 	h.mu.RUnlock()
@@ -1843,84 +2080,17 @@ func (h *ConfigHandler) TestVision(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": restoreErr.Error()})
 		return
 	}
-	oa := req.Vision.OpenAICfgEffective(req.OpenAI)
+	oa := req.Vision.OpenAICfgEffective(base)
 	if strings.TrimSpace(oa.APIKey) == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "API Key 不能为空（可填写 vision.api_key 或 openai.api_key）"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "API Key 不能为空（可选择已配置密钥的模型通道或填写独立 API 密钥）"})
 		return
 	}
 	if strings.TrimSpace(oa.Model) == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "视觉模型不能为空"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "视觉模型不能为空（可填写视觉模型名称或选择已配置模型的通道）"})
 		return
 	}
 
-	baseURL := strings.TrimSuffix(strings.TrimSpace(oa.BaseURL), "/")
-	if baseURL == "" {
-		if strings.EqualFold(strings.TrimSpace(oa.Provider), "claude") {
-			baseURL = "https://api.anthropic.com"
-		} else {
-			baseURL = "https://api.openai.com/v1"
-		}
-	}
-
-	payload := map[string]interface{}{
-		"model": oa.Model,
-		"messages": []map[string]string{
-			{"role": "user", "content": "Hi"},
-		},
-		oa.OutputLimitField(): 5,
-	}
-
-	tmpCfg := &config.OpenAIConfig{
-		Provider: oa.Provider,
-		BaseURL:  baseURL,
-		APIKey:   strings.TrimSpace(oa.APIKey),
-		Model:    oa.Model,
-	}
-	client := openai.NewClient(tmpCfg, nil, h.logger)
-
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
-	defer cancel()
-
-	start := time.Now()
-	var chatResp struct {
-		Model   string `json:"model"`
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	err := client.ChatCompletion(ctx, payload, &chatResp)
-	latency := time.Since(start)
-
-	if err != nil {
-		if apiErr, ok := err.(*openai.APIError); ok {
-			c.JSON(http.StatusOK, gin.H{
-				"success":     false,
-				"error":       fmt.Sprintf("API 返回错误 (HTTP %d): %s", apiErr.StatusCode, apiErr.Body),
-				"status_code": apiErr.StatusCode,
-			})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"error":   "连接失败: " + err.Error(),
-		})
-		return
-	}
-	if len(chatResp.Choices) == 0 {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"error":   "API 响应缺少 choices 字段，请检查 Base URL 与视觉模型名称",
-		})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"success":    true,
-		"model":      chatResp.Model,
-		"latency_ms": latency.Milliseconds(),
-	})
+	h.runVisionImageProbe(c, runtime, oa, req.Vision.DetailEffective())
 }
 
 // TestEmbeddingRequest 测试知识库嵌入模型连接；embedding.api_key/base_url 留空时可传 openai 段作回退。
@@ -2105,6 +2275,12 @@ func (h *ConfigHandler) ApplyConfig(c *gin.Context) {
 	h.executor.SetToolOutputSpillRoot(h.config.MultiAgent.Runtime.ReductionRootDir)
 	h.executor.RegisterTools(h.mcpServer)
 	mcp.RegisterExecutionControlTools(h.mcpServer, h.externalMCPMgr)
+	if h.webSearch != nil {
+		h.webSearch.Register(h.mcpServer)
+	}
+	if h.operations != nil {
+		h.operations.RegisterTools()
+	}
 
 	// 重新注册漏洞记录工具（内置工具，必须注册）
 	if h.vulnerabilityToolRegistrar != nil {
@@ -2143,6 +2319,16 @@ func (h *ConfigHandler) ApplyConfig(c *gin.Context) {
 			h.logger.Error("重新注册批量任务 MCP 工具失败", zap.Error(err))
 		} else {
 			h.logger.Info("批量任务 MCP 工具已重新注册")
+		}
+	}
+
+	// 重新注册 ASM MCP 工具（ApplyConfig 会先 ClearTools，需同步恢复内置 ASM 工具）
+	if h.asmToolRegistrar != nil {
+		h.logger.Info("重新注册 ASM MCP 工具")
+		if err := h.asmToolRegistrar(); err != nil {
+			h.logger.Error("重新注册 ASM MCP 工具失败", zap.Error(err))
+		} else {
+			h.logger.Info("ASM MCP 工具已重新注册")
 		}
 	}
 
@@ -2197,7 +2383,9 @@ func (h *ConfigHandler) ApplyConfig(c *gin.Context) {
 
 	// 更新AttackChainHandler的OpenAI与运行时配置
 	if h.attackChainHandler != nil {
-		if rtUpdater, ok := h.attackChainHandler.(interface{ SetAgentRuntime(config.AgentRuntimeConfig) }); ok {
+		if rtUpdater, ok := h.attackChainHandler.(interface {
+			SetAgentRuntime(config.AgentRuntimeConfig)
+		}); ok {
 			rtUpdater.SetAgentRuntime(h.config.AgentRuntime)
 		}
 		h.attackChainHandler.UpdateConfig(&h.config.OpenAI)
@@ -2206,7 +2394,9 @@ func (h *ConfigHandler) ApplyConfig(c *gin.Context) {
 
 	// 更新检索器配置（如果知识库启用）
 	if h.config.Knowledge.Enabled && h.retrieverUpdater != nil {
-		if rtUpdater, ok := h.retrieverUpdater.(interface{ SetAgentRuntime(config.AgentRuntimeConfig) }); ok {
+		if rtUpdater, ok := h.retrieverUpdater.(interface {
+			SetAgentRuntime(config.AgentRuntimeConfig)
+		}); ok {
 			rtUpdater.SetAgentRuntime(h.config.AgentRuntime)
 		}
 		retrievalConfig := knowledge.RetrievalConfigFromYAML(h.config.Knowledge.Retrieval)
@@ -2260,17 +2450,23 @@ func (h *ConfigHandler) ApplyConfig(c *gin.Context) {
 // SetUpdateSource 记录一键更新的更新源（单个仓库地址；空 = 回到官方仓库）。
 // 走与其他设置相同的写入路径：备份旧文件、按 YAML 文档只改 update 段、原子落盘。
 func (h *ConfigHandler) SetUpdateSource(repo string) error {
-	return h.SetUpdateConfig(config.UpdateConfig{Repo: repo})
+	h.mu.RLock()
+	cur := h.config.Update
+	h.mu.RUnlock()
+	cur.Repo = repo
+	return h.SetUpdateConfig(cur)
 }
 
-// SetUpdateConfig 记录一键更新的仓库地址和目标分支（留空分别回到官方仓库/默认分支）。
+// SetUpdateConfig 记录一键更新的仓库地址、目标分支与可选更新代理（留空分别回到官方仓库/默认分支/系统环境）。
 func (h *ConfigHandler) SetUpdateConfig(cfg config.UpdateConfig) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	previous := h.config.Update
 	h.config.Update = config.UpdateConfig{
-		Repo:   strings.TrimSpace(cfg.Repo),
-		Branch: strings.TrimSpace(cfg.Branch),
+		Repo:    strings.TrimSpace(cfg.Repo),
+		Channel: strings.ToLower(strings.TrimSpace(cfg.Channel)),
+		Branch:  strings.TrimSpace(cfg.Branch),
+		Proxy:   strings.TrimSpace(cfg.Proxy),
 	}
 	if err := h.saveConfig(); err != nil {
 		h.config.Update = previous
@@ -2451,13 +2647,15 @@ func updateMCPConfig(doc *yaml.Node, cfg config.MCPConfig) {
 	setIntInMap(mcpNode, "port", cfg.Port)
 }
 
-// updateUpdateSourceConfig 写入一键更新的更新源（update 段的 repo 与可选 branch 字段）。
-// 两项均留空时把整段删掉，运行时按官方仓库默认分支处理。
+// updateUpdateSourceConfig 写入一键更新的更新源（update 段的 repo、channel、branch 与 proxy 字段）。
+// 全部为默认空值（或仅默认 stable 且无其它自定义项）时删掉整段，运行时按官方仓库正式版与系统环境处理。
 func updateUpdateSourceConfig(doc *yaml.Node, cfg config.UpdateConfig) {
 	root := doc.Content[0]
 	repo := strings.TrimSpace(cfg.Repo)
+	channel := strings.ToLower(strings.TrimSpace(cfg.Channel))
 	branch := strings.TrimSpace(cfg.Branch)
-	if repo == "" && branch == "" {
+	proxy := strings.TrimSpace(cfg.Proxy)
+	if repo == "" && branch == "" && proxy == "" && (channel == "" || channel == "stable") {
 		removeKeyFromMap(root, "update")
 		return
 	}
@@ -2467,10 +2665,20 @@ func updateUpdateSourceConfig(doc *yaml.Node, cfg config.UpdateConfig) {
 	} else {
 		removeKeyFromMap(node, "repo")
 	}
+	if channel != "" {
+		setStringInMap(node, "channel", channel)
+	} else {
+		removeKeyFromMap(node, "channel")
+	}
 	if branch != "" {
 		setStringInMap(node, "branch", branch)
 	} else {
 		removeKeyFromMap(node, "branch")
+	}
+	if proxy != "" {
+		setStringInMap(node, "proxy", proxy)
+	} else {
+		removeKeyFromMap(node, "proxy")
 	}
 }
 
@@ -2478,6 +2686,11 @@ func updateVisionConfig(doc *yaml.Node, cfg config.VisionConfig) {
 	root := doc.Content[0]
 	visionNode := ensureMap(root, "vision")
 	setBoolInMap(visionNode, "enabled", cfg.Enabled)
+	if chID := strings.TrimSpace(cfg.ChannelID); chID != "" {
+		setStringInMap(visionNode, "channel_id", chID)
+	} else {
+		removeKeyFromMap(visionNode, "channel_id")
+	}
 	setStringInMap(visionNode, "api_key", strings.TrimSpace(cfg.APIKey))
 	setStringInMap(visionNode, "base_url", strings.TrimSpace(cfg.BaseURL))
 	setStringInMap(visionNode, "model", strings.TrimSpace(cfg.Model))

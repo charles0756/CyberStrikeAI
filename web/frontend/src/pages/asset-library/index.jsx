@@ -1,8 +1,8 @@
 /** 资产库：筛选、分页、行内操作、详情、新建/编辑、批量、导入、合并、绑定项目、导出。 */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useLocation, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { Banner, Button, Space, Typography } from '@douyinfe/semi-ui';
-import { IconPlus, IconRefresh, IconCloudUploadStroked } from '@douyinfe/semi-icons';
+import { IconBolt, IconPlus, IconRefresh, IconCloudUploadStroked } from '@douyinfe/semi-icons';
 import { api } from '../../lib/http';
 import { useAuth } from '../../lib/auth';
 import { useT } from '../../lib/i18n';
@@ -80,10 +80,12 @@ export default function AssetLibraryPage() {
 
 function AssetLibraryWorkspace({ projectId, scope, projectResource, searchParams, setSearchParams }) {
     const t = useT();
+    const navigate = useNavigate();
     const { hasPermission } = useAuth();
     const canRead = hasPermission('asset:read');
     const canWrite = hasPermission('asset:write');
     const canDelete = hasPermission('asset:delete');
+    const canASMScan = hasPermission('mcp:write');
 
     const deepId = searchParams.get('id') || '';
     const scopeQuery = useMemo(() => ({
@@ -241,10 +243,10 @@ function AssetLibraryWorkspace({ projectId, scope, projectResource, searchParams
             onOk: async () => {
                 try {
                     const result = await api.post('/assets/batch-delete', { asset_ids: ids });
-                    toastSuccess(`已删除 ${Number(result?.deleted || ids.length)} 个资产`);
+                    toastSuccess(t('assets.batchDeleteDone', { count: Number(result?.deleted || ids.length) }, `已删除 ${Number(result?.deleted || ids.length)} 个资产`));
                     await afterWrite();
                 } catch (deleteError) {
-                    toastError(deleteError, '批量删除失败');
+                    toastError(deleteError, t('assets.batchDeleteFailed', null, '批量删除失败'));
                 }
             }
         });
@@ -264,7 +266,7 @@ function AssetLibraryWorkspace({ projectId, scope, projectResource, searchParams
             setSelection({ keys: rows.map(item => item.id), rows });
             toastSuccess(t('assets.allResultsSelected', { count: rows.length }, `已选择 ${rows.length} 项`));
         } catch (selectionError) {
-            if (revision === selectionRevision.current) toastError(selectionError, '选择全部结果失败');
+            if (revision === selectionRevision.current) toastError(selectionError, t('assets.selectAllFailed', null, '选择全部结果失败'));
         }
     };
 
@@ -280,15 +282,15 @@ function AssetLibraryWorkspace({ projectId, scope, projectResource, searchParams
                 rows = assets;
             }
             if (!rows.length) {
-                toastWarning('没有可导出的资产');
+                toastWarning(t('assets.exportEmpty', null, '没有可导出的资产'));
                 return;
             }
             const stamp = new Date().toISOString().slice(0, 10);
-            if (format === 'xlsx') await writeWorkbook(`assets-${stamp}.xlsx`, [['Assets', assetExportRows(rows)]]);
-            else downloadTextFile(`assets-${stamp}.csv`, assetsToCsv(rows));
-            toastSuccess(`已导出 ${rows.length} 个资产`);
+            if (format === 'xlsx') await writeWorkbook(`assets-${stamp}.xlsx`, [['Assets', assetExportRows(rows, t)]]);
+            else downloadTextFile(`assets-${stamp}.csv`, assetsToCsv(rows, t));
+            toastSuccess(t('assets.exportDone', { count: rows.length }, `已导出 ${rows.length} 个资产`));
         } catch (exportError) {
-            toastError(exportError, '导出失败');
+            toastError(exportError, t('assets.exportFailed', null, '导出失败'));
         } finally {
             setExporting(false);
         }
@@ -303,10 +305,36 @@ function AssetLibraryWorkspace({ projectId, scope, projectResource, searchParams
     const mixedProjects = new Set(selection.rows.map(asset => asset.project_id || '')).size > 1;
     const canChangeSelection = selectedCount > 0 && !queryPending && !mixedProjects;
 
+    const pushSelectionToASM = () => {
+        if (!canChangeSelection) return;
+        const targets = Array.from(new Set(
+            selection.rows
+                .map(row => String(row.domain || row.ip || row.host || '').trim())
+                .filter(Boolean)
+        ));
+        if (!targets.length) {
+            toastWarning(t('assets.asmScanNoTargets', null, '所选资产没有可用于扫描的域名或 IP'));
+            return;
+        }
+        const selectedProjectId = selection.rows[0]?.project_id || projectId || '';
+        try {
+            sessionStorage.setItem('csai.asm.prefill', JSON.stringify({
+                projectId: selectedProjectId,
+                targets: targets.join('\n'),
+                name: t('assets.asmScanTaskName', { count: targets.length }, `资产库联动扫描 (${targets.length} 目标)`)
+            }));
+        } catch {
+            // Fall back to URL navigation if storage is unavailable.
+        }
+        const qs = new URLSearchParams({ create: '1' });
+        if (selectedProjectId) qs.set('project_id', selectedProjectId);
+        navigate(`/asm-scan?${qs}`);
+    };
+
     if (!canRead) {
         return (
             <div className="asset-library-page">
-                <PageHeader title={t('assets.libraryTitle', null, '资产库')} description="资产列表、批量操作与导入需要资产读取权限。" />
+                <PageHeader title={t('assets.libraryTitle', null, '资产库')} description={t('assetRecords.readRequired')} />
                 <Banner
                     type="warning"
                     bordered
@@ -395,6 +423,11 @@ function AssetLibraryWorkspace({ projectId, scope, projectResource, searchParams
                         </Button>
                     </Space>
                     <Space>
+                        {canASMScan && (
+                            <Button size="small" icon={<IconBolt />} disabled={!canChangeSelection} onClick={pushSelectionToASM}>
+                                {t('assets.pushToAsmScan', null, '推送至 ASM 扫描')}
+                            </Button>
+                        )}
                         {canWrite && (
                             <Button size="small" disabled={!canChangeSelection || selectedCount < 2 || !canDelete} onClick={() => setMergeOpen(true)}>
                                 {t('assets.mergeDuplicates', null, '合并重复资产')}

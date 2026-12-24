@@ -60,7 +60,7 @@ https://127.0.0.1:8080/
 
 | 镜像档位 | 预构建镜像标签 / 构建 target | 基础环境与预装范围 | 适用场景 |
 | --- | --- | --- | --- |
-| **标准轻量版（默认）** | `ghcr.io/sycun/cyberstrikeai:latest`（`--target slim`） | Debian Bookworm Slim + Go 服务 + Node.js 22（Pi 1.7.0）+ Python `venv` + `nmap` / `curl` / `dig` / `nc` / `git` | 体积小、启动快；通过外部 MCP 接入工具或仅用内置/Python 工具 |
+| **标准轻量版（默认）** | `ghcr.io/sycun/cyberstrikeai:latest`（`--target slim`） | Debian Bookworm Slim + Go 服务 + Node.js 22（Pi 1.10.0）+ Python `venv` + `nmap` / `curl` / `dig` / `nc` / `git` | 体积小、启动快；通过外部 MCP 接入工具或仅用内置/Python 工具 |
 | **Kali 工具增强版** | `ghcr.io/sycun/cyberstrikeai:kali`（`--target kali`） | Kali Rolling + 上述平台运行时 + 常见渗透测试 CLI（`nmap`、`sqlmap`、`nuclei`、`ffuf`、`gobuster`、`subfinder`、`httpx-toolkit`、`hydra`、`nikto`、`whatweb`、`radare2` 等） | 开箱即用的容器化安全测试执行环境 |
 
 ### 1. 使用 Docker Compose 启动
@@ -228,12 +228,23 @@ sudo journalctl -u cyberstrikeai -f
 
 - `config.yaml`
 - `data/conversations.db`
-- `data/knowledge.db`
+- `data/secret.key`（或密钥管理器中的 `CSAI_SECRET_KEY`）
+- `data/knowledge.db`（配置了独立知识库时）
 - `data/pi-sessions/`
 - 自定义 `tools/roles/skills/agents/knowledge_base`
 - 上传文件目录 `chat_uploads/`
 
-SQLite 热备份时最好先停止服务，或至少复制 `*.db`、`*.db-wal`、`*.db-shm` 三类文件。
+完整备份前先停止所有写入进程，再一起复制配置、整个数据目录、附件和自定义目录。路径以当前配置及实际挂载为准。加密凭据依赖会话数据库同目录的 `secret.key`。如果部署使用 `CSAI_SECRET_KEY`，请在密钥管理器中保留对应版本，恢复时先配置相同的值。
+
+在线备份单个 SQLite 数据库时，使用 SQLite 自带的 `.backup` 生成一致快照。逐个复制活动的数据库及 WAL 文件可能跨越不同的提交。以下示例在默认路径运行，把快照写入一个新建的私有目录。
+
+```bash
+backup_dir=$(mktemp -d) &&
+sqlite3 -readonly data/conversations.db ".backup '$backup_dir/conversations.db'" &&
+sqlite3 "$backup_dir/conversations.db" 'PRAGMA integrity_check;'
+```
+
+完整性检查应返回 `ok`。将验证过的快照转存至持久备份位置。独立知识库需要另做快照。多个数据库各自的快照与附件可能对应不同时间点，需要整站一致时使用停写备份。恢复演练应在空目录中进行，用备份配置和原密钥打开历史会话、读取附件并解密一条测试凭据。
 
 ## 升级
 

@@ -10,6 +10,7 @@ import (
 	"cyberstrike-ai/internal/agentruntime"
 	"cyberstrike-ai/internal/database"
 	"cyberstrike-ai/internal/deepassessment"
+	"cyberstrike-ai/internal/project"
 	"cyberstrike-ai/internal/promptguard"
 	"cyberstrike-ai/internal/security"
 	"github.com/gin-gonic/gin"
@@ -130,14 +131,35 @@ func (r *deepAssessmentRuntime) context(t *deepassessment.Task) (string, error) 
 	counts := map[string]int{}
 	pending := []map[string]any{}
 	running := []map[string]any{}
+	blocked := []map[string]any{}
 	for _, s := range t.Queue() {
 		counts[s.Status]++
 		brief := map[string]any{"id": s.ID, "title": deepassessment.Clip(s.Title, 200), "priority": s.Priority, "asset_ids": s.AssetIDs, "source_ids": s.Sources, "depends_on": s.DependsOn}
 		if s.Status == "pending" && len(pending) < 16 {
+			ready := t.Ready(s) && !s.UserPaused
+			brief["ready"] = ready
+			if s.UserPaused {
+				brief["user_paused"] = true
+			} else if !ready {
+				unmet, deadlocked := t.UnmetDependencies(s)
+				if len(unmet) > 0 {
+					brief["unmet_depends_on"] = unmet
+				}
+				if deadlocked {
+					brief["dependency_deadlocked"] = true
+				}
+			}
 			pending = append(pending, brief)
 		}
 		if s.Status == "running" {
 			running = append(running, brief)
+		}
+		if (s.Status == "blocked" || s.Status == "failed" || s.Status == "interrupted") && len(blocked) < 16 {
+			entry := map[string]any{"id": s.ID, "status": s.Status, "title": deepassessment.Clip(s.Title, 160)}
+			if deps := t.DependedByPending(s.ID); len(deps) > 0 {
+				entry["blocks_pending"] = deps
+			}
+			blocked = append(blocked, entry)
 		}
 	}
 	facts, err := r.h.deepAssessments.Store.Facts(t.ID, "", 0)
@@ -148,7 +170,21 @@ func (r *deepAssessmentRuntime) context(t *deepassessment.Task) (string, error) 
 		facts[i].Body = ""
 		facts[i].Summary = deepassessment.Clip(facts[i].Summary, 300)
 	}
-	situation := map[string]any{"intent_counts": counts, "pending_intents": pending, "running_intents": running, "recent_facts": facts, "queue_tool": "assessment_intents"}
+	stall := t.StallDiagnostic()
+	situation := map[string]any{
+		"intent_counts":      counts,
+		"ready_intent_count": stall.ReadyCount,
+		"pending_intents":    pending,
+		"running_intents":    running,
+		"recent_facts":       facts,
+		"queue_tool":         "assessment_intents",
+	}
+	if len(blocked) > 0 {
+		situation["blocked_or_failed_intents"] = blocked
+	}
+	if stall.RunningCount == 0 && stall.ReadyCount == 0 && len(t.Steps) > 0 {
+		situation["stall_diagnostic"] = stall
+	}
 	if matrix, matErr := r.h.deepAssessments.Store.AcceptanceMatrix(t); matErr == nil && len(matrix) > 0 {
 		items := make([]map[string]any, 0, min(len(matrix), 32))
 		for i, row := range matrix {
@@ -224,6 +260,7 @@ func (r *deepAssessmentRuntime) context(t *deepassessment.Task) (string, error) 
 		}
 	}
 	var projectScopeJSON string
+	var projectScopeBlock string
 	var projectLessons string
 	if strings.TrimSpace(t.ProjectID) != "" && p.HasPermission("project:read") {
 		proj, projErr := r.h.db.GetProject(t.ProjectID)
@@ -236,6 +273,7 @@ func (r *deepAssessmentRuntime) context(t *deepassessment.Task) (string, error) 
 		if proj != nil && proj.Status == database.ProjectStatusArchived {
 			situation["project_archived"] = true
 		} else if proj != nil {
+			projectScopeBlock = strings.TrimSpace(project.BuildScopeBlock(proj))
 			rows, factErr := r.h.db.ListProjectFacts(t.ProjectID, database.ProjectFactListFilter{
 				ExcludeDeprecated:          true,
 				RestrictContextCheckpoints: true,
@@ -271,6 +309,22 @@ func (r *deepAssessmentRuntime) context(t *deepassessment.Task) (string, error) 
 	if planNotes.Revision > 0 {
 		situation["plan_notes_revision"] = planNotes.Revision
 	}
+	if openHyps, hypErr := r.h.deepAssessments.Store.ListHypotheses(t.ID, "open", 0, 12); hypErr == nil && len(openHyps) > 0 {
+		situation["open_hypotheses"] = openHyps
+	}
+	if closedHyps, hypErr := r.h.deepAssessments.Store.ListHypotheses(t.ID, "closed", 0, 12); hypErr == nil && len(closedHyps) > 0 {
+		situation["closed_hypotheses"] = closedHyps
+	}
+	if caps, capErr := r.h.deepAssessments.Store.ListCapabilities(t.ID, "", 0, 16); capErr == nil && len(caps) > 0 {
+		situation["capabilities"] = caps
+	}
+	if disc, discErr := r.h.deepAssessments.Store.ListDiscoveryArtifacts(t.ID); discErr == nil && len(disc) > 0 {
+		situation["discovery_artifacts"] = disc
+	}
+	if creds, credErr := r.h.deepAssessments.Store.ListCredentials(t.ID); credErr == nil && len(creds) > 0 {
+		situation["test_credentials"] = creds
+	}
+	situation["capability_policy"] = map[bool]string{true: deepassessment.CapabilityPolicyStrict, false: deepassessment.CapabilityPolicyShadow}[strings.EqualFold(t.CapabilityPolicy, deepassessment.CapabilityPolicyStrict)]
 	state, _ := json.Marshal(situation)
 	env := promptguard.NewEnvelope()
 	policyBlock := deepassessment.RenderTaskExecutionPolicy(t, ledger.Goals, ledger.Constraints, projectScopeJSON)
@@ -280,6 +334,11 @@ func (r *deepAssessmentRuntime) context(t *deepassessment.Task) (string, error) 
 	out.WriteString(env.Intro())
 	out.WriteString("\n")
 	out.WriteString(deepAssessmentContext(t))
+	if projectScopeBlock != "" {
+		out.WriteString("\n")
+		out.WriteString(projectScopeBlock)
+		out.WriteString("\n")
+	}
 	out.WriteString(policyBlock)
 	out.WriteString("\n")
 	out.WriteString(env.Wrap("situation", "预取持久态势（完整队列/事实按需分页读取）：\n"+string(state)))

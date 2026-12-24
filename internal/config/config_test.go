@@ -419,7 +419,7 @@ func TestLoadUpdateRepoReadsOnlyTheSourceField(t *testing.T) {
 	path := filepath.Join(dir, "config.yaml")
 	// The rest of the file may be broken or unvalidatable; the CLI only asks for the
 	// update source, and a full config load must not be a precondition for updating.
-	if err := os.WriteFile(path, []byte("update:\n  repo: https://github.com/Sycun/CyberStrikeAI.git\nserver:\n  port: 8088\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte("update:\n  repo: https://github.com/Sycun/CyberStrikeAI.git\n  channel: beta\n  branch: main\n  proxy: http://192.168.1.2:7890\nserver:\n  port: 8088\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	repo, err := LoadUpdateRepo(path)
@@ -428,6 +428,19 @@ func TestLoadUpdateRepoReadsOnlyTheSourceField(t *testing.T) {
 	}
 	if repo != "https://github.com/Sycun/CyberStrikeAI.git" {
 		t.Fatalf("repo = %q, want the configured address", repo)
+	}
+	uCfg, err := LoadUpdateConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uCfg.Repo != "https://github.com/Sycun/CyberStrikeAI.git" || uCfg.Channel != "beta" || uCfg.EffectiveChannel() != "beta" || uCfg.Branch != "main" || uCfg.Proxy != "http://192.168.1.2:7890" {
+		t.Fatalf("LoadUpdateConfig = %+v, want repo+channel+branch+proxy", uCfg)
+	}
+	if defCh := (UpdateConfig{}).EffectiveChannel(); defCh != "stable" {
+		t.Fatalf("empty UpdateConfig.EffectiveChannel() = %q, want stable", defCh)
+	}
+	if legacyBranchCh := (UpdateConfig{Branch: "feat/x"}).EffectiveChannel(); legacyBranchCh != "beta" {
+		t.Fatalf("legacy branch-configured UpdateConfig.EffectiveChannel() = %q, want beta", legacyBranchCh)
 	}
 
 	// Unset and missing files both mean "the official repository is the default".
@@ -685,5 +698,61 @@ func TestVersionWritePreservesConfigSymlink(t *testing.T) {
 	}
 	if got := readTestFile(t, target); got != original {
 		t.Fatal("version removal changed original settings")
+	}
+}
+
+func TestResolveAIChannelRejectsMissingExplicitIDAndResolvesUniqueDisplayName(t *testing.T) {
+	t.Parallel()
+	cfg := &Config{
+		OpenAI: OpenAIConfig{
+			Provider: "openai",
+			BaseURL:  "https://primary.example/v1",
+			APIKey:   "primary-key",
+			Model:    "primary-model",
+		},
+		AI: AIConfig{
+			DefaultChannel: "default",
+			Channels: map[string]AIChannelConfig{
+				"default": {
+					Name:     "默认主模型",
+					Provider: "openai",
+					BaseURL:  "https://primary.example/v1",
+					APIKey:   "primary-key",
+					Model:    "primary-model",
+				},
+				"channel-1": {
+					Name:     "备用模型",
+					Provider: "openai",
+					BaseURL:  "https://backup.example/v1",
+					APIKey:   "backup-key",
+					Model:    "backup-model",
+				},
+			},
+		},
+	}
+
+	// Missing explicit channel ID must NOT silently fall back to cfg.OpenAI (ok=true).
+	if _, _, ok := cfg.ResolveAIChannel("nonexistent-channel"); ok {
+		t.Fatal("expected ResolveAIChannel(nonexistent-channel) to return ok=false")
+	}
+	if _, _, ok := cfg.ResolveAIChannel("不存在的中文通道"); ok {
+		t.Fatal("expected ResolveAIChannel(不存在的中文通道) to return ok=false instead of collapsing to default")
+	}
+
+	// Unique display name ("备用模型") resolves cleanly to channel-1 instead of collapsing to "default".
+	oa, id, ok := cfg.ResolveAIChannel("备用模型")
+	if !ok || id != "channel-1" || oa.Model != "backup-model" || oa.APIKey != "backup-key" {
+		t.Fatalf("ResolveAIChannel(备用模型) = (%+v, %q, %v), want channel-1/backup-model", oa, id, ok)
+	}
+
+	// Empty channel ID still resolves the default channel (or legacy OpenAI when AI.Channels is empty).
+	defOA, defID, defOK := cfg.ResolveAIChannel("")
+	if !defOK || defID != "default" || defOA.Model != "primary-model" {
+		t.Fatalf("ResolveAIChannel(\"\") = (%+v, %q, %v)", defOA, defID, defOK)
+	}
+	legacy := &Config{OpenAI: OpenAIConfig{Model: "legacy-only", BaseURL: "https://legacy.example/v1"}}
+	legOA, _, legOK := legacy.ResolveAIChannel("")
+	if !legOK || legOA.Model != "legacy-only" {
+		t.Fatalf("legacy ResolveAIChannel(\"\") = (%+v, %v)", legOA, legOK)
 	}
 }

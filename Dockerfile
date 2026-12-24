@@ -5,7 +5,7 @@
 #
 # Targets:
 #   - slim (default): Lightweight Debian Bookworm runtime with Go server,
-#                     Node.js 22 (Pi 1.7.0 worker), Python venv & core net tools.
+#                     Node.js 22 (Pi 1.10.0 worker), Python venv & core net tools.
 #   - kali:           Full security assessment image based on Kali Linux with
 #                     pre-installed offensive CLI tools (nmap, sqlmap, nuclei,
 #                     ffuf, gobuster, subfinder, httpx-toolkit, hydra, etc.).
@@ -16,12 +16,12 @@
 # ==============================================================================
 
 ARG NODE_IMAGE=node:22-bookworm-slim
-ARG GO_IMAGE=golang:1.25-bookworm
+ARG GO_IMAGE=golang:1.26-bookworm
 ARG SLIM_BASE_IMAGE=debian:bookworm-slim
 ARG KALI_BASE_IMAGE=kalilinux/kali-rolling
 
 # ------------------------------------------------------------------------------
-# Stage 1: Node.js 22 runtime provider (>= 22.19 required by Pi 1.7.0)
+# Stage 1: Node.js 22 runtime provider (>= 22.19 required by Pi 1.10.0)
 # ------------------------------------------------------------------------------
 FROM ${NODE_IMAGE} AS node-runtime
 
@@ -77,6 +77,9 @@ RUN if [ "${NPM_REGISTRY}" != "https://registry.npmjs.org" ]; then \
         if [ -d "${bundle}/node_modules" ]; then \
             (cd "${bundle}" && npm prune --omit=dev --no-audit --no-fund); \
         fi; \
+        if [ -d "${bundle}/dist" ] && [ ! -e runtime/pi/dist ]; then \
+            ln -s "${bundle#runtime/pi/}/dist" runtime/pi/dist; \
+        fi; \
     done && \
     go build -trimpath \
         -ldflags="-s -w -X cyberstrike-ai/internal/handler.defaultBuildRevision=${VCS_REF}" \
@@ -105,6 +108,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         dnsutils \
         file \
         git \
+        ripgrep \
         iputils-ping \
         jq \
         libsqlite3-0 \
@@ -192,6 +196,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         dnsutils \
         file \
         git \
+        ripgrep \
         iputils-ping \
         jq \
         libsqlite3-0 \

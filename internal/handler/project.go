@@ -1,13 +1,17 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
 	"cyberstrike-ai/internal/attackchain"
+	"cyberstrike-ai/internal/audit"
 	"cyberstrike-ai/internal/database"
+	"cyberstrike-ai/internal/multiagent"
 	"cyberstrike-ai/internal/project"
 	"cyberstrike-ai/internal/security"
 
@@ -27,8 +31,11 @@ func clampProjectDescription(s string) string {
 
 // ProjectHandler 项目管理处理器。
 type ProjectHandler struct {
-	db     *database.DB
-	logger *zap.Logger
+	audit   *audit.Service
+	runtime *AgentHandler
+	c2      *C2Handler
+	db      *database.DB
+	logger  *zap.Logger
 }
 
 // NewProjectHandler 创建项目管理处理器。
@@ -42,6 +49,22 @@ type createProjectRequest struct {
 	ScopeJSON   string `json:"scope_json"`
 	LessonsMode string `json:"lessons_mode" binding:"omitempty,oneof=off shadow inject"`
 	Status      string `json:"status"`
+	// DefaultAgentProfile 项目内多代理对话默认使用的编排配置（主代理 ID）。
+	DefaultAgentProfile string `json:"default_agent_profile"`
+}
+
+// validateProjectAgentProfile 校验项目默认编排配置存在；空字符串表示不设置。
+func (h *ProjectHandler) validateProjectAgentProfile(id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	dir := ""
+	if h.runtime != nil {
+		dir = h.runtime.agentsMarkdownDir
+	}
+	_, err := multiagent.LookupAgentProfile(dir, id)
+	return err
 }
 
 // CreateProject POST /api/projects
@@ -51,12 +74,17 @@ func (h *ProjectHandler) CreateProject(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if err := h.validateProjectAgentProfile(req.DefaultAgentProfile); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	p := &database.Project{
-		Name:        strings.TrimSpace(req.Name),
-		Description: clampProjectDescription(req.Description),
-		ScopeJSON:   req.ScopeJSON,
-		LessonsMode: req.LessonsMode,
-		Status:      strings.TrimSpace(req.Status),
+		Name:                strings.TrimSpace(req.Name),
+		Description:         clampProjectDescription(req.Description),
+		ScopeJSON:           req.ScopeJSON,
+		LessonsMode:         req.LessonsMode,
+		Status:              strings.TrimSpace(req.Status),
+		DefaultAgentProfile: strings.TrimSpace(req.DefaultAgentProfile),
 	}
 	created, err := h.db.CreateProject(p)
 	if err != nil {
@@ -68,6 +96,7 @@ func (h *ProjectHandler) CreateProject(c *gin.Context) {
 		_ = h.db.SetResourceOwner("project", created.ID, session.UserID)
 		_ = h.db.AssignResourceToUser(session.UserID, "project", created.ID)
 	}
+	h.syncProjectScopeAssetsForContext(c, created)
 	c.JSON(http.StatusOK, created)
 }
 
@@ -148,9 +177,14 @@ func (h *ProjectHandler) ListProjectConversations(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "项目不存在"})
 		return
 	}
+	archiveMode, archErr := database.ParseConversationArchiveFilter(c.Query("archived"))
+	if archErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": archErr.Error()})
+		return
+	}
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "100"))
 	offset, _ := strconv.Atoi(c.Query("offset"))
-	list, err := h.db.ListConversationsByProjectID(projectID, limit, offset)
+	list, err := h.db.ListConversationsByProjectID(projectID, limit, offset, archiveMode)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -158,12 +192,16 @@ func (h *ProjectHandler) ListProjectConversations(c *gin.Context) {
 	if list == nil {
 		list = []*database.Conversation{}
 	}
-	total, _ := h.db.CountConversationsByProjectID(projectID)
+	total, _ := h.db.CountConversationsByProjectID(projectID, archiveMode)
+	activeTotal, _ := h.db.CountConversationsByProjectID(projectID, database.ConversationArchiveActive)
+	archivedTotal, _ := h.db.CountConversationsByProjectID(projectID, database.ConversationArchiveArchived)
 	c.JSON(http.StatusOK, gin.H{
-		"conversations": list,
-		"total":         total,
-		"limit":         limit,
-		"offset":        offset,
+		"conversations":  list,
+		"total":          total,
+		"active_total":   activeTotal,
+		"archived_total": archivedTotal,
+		"limit":          limit,
+		"offset":         offset,
 	})
 }
 
@@ -204,6 +242,12 @@ func (h *ProjectHandler) UpdateProject(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "lessons_mode 必须为 off、shadow 或 inject"})
 		return
 	}
+	if req.DefaultAgentProfile != nil {
+		if err := h.validateProjectAgentProfile(*req.DefaultAgentProfile); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+	}
 	p, err := h.db.UpdateProject(c.Param("id"), req)
 	if err == database.ErrProjectNotFound {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
@@ -213,13 +257,123 @@ func (h *ProjectHandler) UpdateProject(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	if req.ScopeJSON != nil || (req.Status != nil && *req.Status == database.ProjectStatusActive) {
+		h.syncProjectScopeAssetsForContext(c, p)
+	}
 	c.JSON(http.StatusOK, p)
+}
+
+func (h *ProjectHandler) syncProjectScopeAssetsForContext(c *gin.Context, p *database.Project) {
+	if h == nil || h.db == nil || p == nil || p.Status == database.ProjectStatusArchived || strings.TrimSpace(p.ScopeJSON) == "" {
+		return
+	}
+	if session, ok := security.CurrentSession(c); ok {
+		if security.SessionHasPermission(c, "asset:write") {
+			_, _ = h.db.SyncProjectPrecipitatedAssets(p.ID, session.UserID, session.ScopeFor("asset:write") == database.RBACScopeAll)
+		}
+		return
+	}
+	_, _ = h.db.SyncProjectPrecipitatedAssets(p.ID, "", true)
+}
+
+func (h *ProjectHandler) SetAudit(service *audit.Service) { h.audit = service }
+
+// SetDeletionRuntime keeps the in-memory task lists consistent with the database.
+func (h *ProjectHandler) SetDeletionRuntime(runtime *AgentHandler) { h.runtime = runtime }
+
+// SetDeletionC2 attaches live C2 listener state so project deletion neither leaks
+// active listeners nor blocks on persisted status='running' when C2 is disabled.
+func (h *ProjectHandler) SetDeletionC2(c2Handler *C2Handler) { h.c2 = c2Handler }
+
+func (h *ProjectHandler) deleteRecords(id string, access database.ProjectDeleteAccess) error {
+	opts := database.ProjectDeleteOptions{
+		Access:            access,
+		C2RuntimeAttached: h.c2 != nil,
+		C2ListenerBusy:    h.c2.IsListenerRunning,
+	}
+	if h.runtime == nil {
+		_, err := h.db.DeleteProjectRecordsWithOptions(id, opts)
+		return err
+	}
+	runWithAssessmentGuard := func(fn func(func(string) bool) error) error {
+		if h.runtime.deepAssessments == nil {
+			return fn(nil)
+		}
+		return h.runtime.deepAssessments.WithIdleGuard(fn)
+	}
+	return runWithAssessmentGuard(func(assessmentBusy func(string) bool) error {
+		opts.AssessmentBusy = assessmentBusy
+		queues, tasks := h.runtime.batchTaskManager, h.runtime.tasks
+		if queues != nil {
+			queues.mu.Lock()
+			defer queues.mu.Unlock()
+			for key, queue := range queues.queues {
+				if queue.ProjectID == id {
+					if _, active := queues.queueExecutors[key]; active || queue.Status == BatchQueueStatusRunning {
+						return fmt.Errorf("%w（批量任务）", database.ErrProjectBusy)
+					}
+				}
+			}
+		}
+		if tasks != nil {
+			tasks.mu.Lock()
+			defer tasks.mu.Unlock()
+			opts.ChatBusy = func(chat string) bool { return tasks.tasks[chat] != nil }
+		}
+		chats, err := h.db.DeleteProjectRecordsWithOptions(id, opts)
+		if err != nil {
+			return err
+		}
+		if tasks != nil {
+			removed := make(map[string]bool, len(chats))
+			for _, chat := range chats {
+				removed[chat] = true
+			}
+			tasks.completedTasks = slices.DeleteFunc(tasks.completedTasks, func(t *CompletedTask) bool { return removed[t.ConversationID] })
+		}
+		if queues != nil {
+			for key, queue := range queues.queues {
+				if queue.ProjectID == id {
+					delete(queues.queues, key)
+					delete(queues.taskCancels, key)
+					delete(queues.singleRunTasks, key)
+				}
+			}
+		}
+		return nil
+	})
 }
 
 // DeleteProject DELETE /api/projects/:id
 func (h *ProjectHandler) DeleteProject(c *gin.Context) {
-	if err := h.db.DeleteProject(c.Param("id")); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	id := c.Param("id")
+	var access database.ProjectDeleteAccess
+	if session, ok := security.CurrentSession(c); ok {
+		access = database.ProjectDeleteAccess{
+			Enforce:       true,
+			UserID:        session.UserID,
+			Scope:         session.Scope,
+			HasPermission: func(perm string) bool { return security.SessionHasPermission(c, perm) },
+		}
+	}
+	if err := h.deleteRecords(id, access); err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, database.ErrProjectForbidden):
+			status = http.StatusForbidden
+		case errors.Is(err, database.ErrProjectNotFound):
+			status = http.StatusNotFound
+		case errors.Is(err, database.ErrProjectBusy):
+			status = http.StatusConflict
+		}
+		c.JSON(status, gin.H{"error": err.Error()})
+		return
+	}
+	if h.audit != nil {
+		h.audit.RecordOK(c, "project", "delete", "永久删除项目及其关联数据", "project", id, nil)
+	}
+	if err := h.db.FinishProjectDeletion(id); err != nil {
+		c.JSON(http.StatusAccepted, gin.H{"cleanup_pending": true})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true})

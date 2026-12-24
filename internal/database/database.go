@@ -54,6 +54,13 @@ func configureSQLitePragmas(db *sql.DB) error {
 // DB 数据库连接
 type DB struct {
 	*sql.DB
+	projectCleanupMu         sync.Mutex
+	projectKnowledgeDB       string
+	projectC2Root            string
+	projectWorkflowCkptDir   string
+	dbPath                   string
+	ephemeralSecretKey       []byte
+	secretKeyMu              sync.Mutex
 	logger                   *zap.Logger
 	conversationArtifactsDir string
 	agentPlantaskBaseDir     string // skills_dir + plantask_rel_dir (per-conversation subdirs)
@@ -85,12 +92,18 @@ func (db *DB) startPassiveCheckpointLoop(name string) {
 
 		// 启动后先尝试一次，尽快回收已有 WAL 堆积。
 		db.runPassiveCheckpoint("startup")
+		if name == "conversations" {
+			db.retryProjectDeletions()
+		}
 		for {
 			select {
 			case <-db.checkpointStop:
 				return
 			case <-ticker.C:
 				db.runPassiveCheckpoint("ticker")
+				if name == "conversations" {
+					db.retryProjectDeletions()
+				}
 			}
 		}
 	}()
@@ -148,6 +161,7 @@ func NewDB(dbPath string, logger *zap.Logger) (*DB, error) {
 
 	database := &DB{
 		DB:     db,
+		dbPath: dbPath,
 		logger: logger,
 	}
 	// Keep conversation-scoped artifacts near database files, so cleanup can follow conversation lifecycle.
@@ -200,12 +214,41 @@ func (db *DB) SetChatUploadsDir(dir string) {
 	db.chatUploadsDir = strings.TrimSpace(dir)
 }
 
+// SetProjectCleanupStores configures the auxiliary stores used by project deletion.
+func (db *DB) SetProjectCleanupStores(knowledgePath, c2Root string, workflowCheckpointsDir ...string) {
+	if db == nil {
+		return
+	}
+	db.projectKnowledgeDB = strings.TrimSpace(knowledgePath)
+	db.projectC2Root = strings.TrimSpace(c2Root)
+	if len(workflowCheckpointsDir) > 0 {
+		db.projectWorkflowCkptDir = strings.TrimSpace(workflowCheckpointsDir[0])
+	}
+}
+
+// DBPath returns the configured SQLite database path (empty or :memory: for in-memory instances).
+func (db *DB) DBPath() string {
+	if db == nil {
+		return ""
+	}
+	return db.dbPath
+}
+
 // initTables 初始化数据库表
 func (db *DB) initTables() error {
 	if err := db.reconcileSchema(applicationSchema); err != nil {
 		return err
 	}
 	// Data migrations are separate from schema repair.
+	// Older unbinds wrote a project suppression and the asset in the same
+	// transaction with the same timestamp. A stale move alone is ambiguous.
+	if _, err := db.Exec(`UPDATE assets SET manually_unbound = 1
+		WHERE manually_unbound = 0 AND COALESCE(project_id, '') = '' AND id IN (
+			SELECT a.id FROM asset_suppressions s JOIN assets a ON a.dedup_key = s.dedup_key
+			WHERE s.reason = 'reassigned' AND s.scope_project_id <> '' AND s.updated_at = a.updated_at
+		)`); err != nil {
+		return fmt.Errorf("回填资产手动解绑状态失败: %w", err)
+	}
 	if _, err := db.Exec("UPDATE messages SET updated_at = created_at WHERE updated_at IS NULL OR updated_at = ''"); err != nil {
 		return fmt.Errorf("回填消息更新时间失败: %w", err)
 	}

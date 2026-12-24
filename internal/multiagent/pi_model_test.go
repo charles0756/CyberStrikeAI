@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"cyberstrike-ai/internal/agent"
+	"cyberstrike-ai/internal/agentruntime"
 	"cyberstrike-ai/internal/config"
 	"go.uber.org/zap"
 )
@@ -147,6 +148,312 @@ func TestPiCompatibleReasoningUsesSystemMessages(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func TestPiOpenRouterModelConfigAndStructuredRefusal(t *testing.T) {
+	oa := config.OpenAIConfig{
+		Provider: "openrouter",
+		Model:    "thinkingmachines/inkling-2-mini",
+		Reasoning: config.OpenAIReasoningConfig{
+			Mode:    "on",
+			Effort:  "minimal",
+			Profile: "openai_compat",
+		},
+	}
+	model := piModelConfig(oa, nil, "")
+	if model.BaseURL != "https://openrouter.ai/api/v1" || model.Thinking != "minimal" {
+		t.Fatalf("unexpected OpenRouter model config: %+v", model)
+	}
+	if _, dup := model.ExtraFields["reasoning_effort"]; dup {
+		t.Fatalf("OpenRouter extraFields must omit conflicting reasoning_effort: %+v", model.ExtraFields)
+	}
+
+	cfg := piTestConfig(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		_, _ = w.Write([]byte("data: {\"id\":\"ref-1\",\"object\":\"chat.completion.chunk\",\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"refusal\":\"Safety policy declined this request.\"},\"finish_reason\":null}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"id\":\"ref-1\",\"object\":\"chat.completion.chunk\",\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+	cfg.OpenAI.BaseURL = server.URL + "/v1"
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	result, err := RunSingleAgent(ctx, cfg, &cfg.MultiAgent, piTestAgent(cfg, nil), nil, zap.NewNop(), "", "", "Pen test exampleurl.com", nil, nil, nil, nil, "")
+	if err != nil || result == nil || result.Response != "Safety policy declined this request." {
+		t.Fatalf("expected structured refusal text preserved in RunResult, got result=%+v err=%v", result, err)
+	}
+}
+
+func TestPiNativeReasoningWirePayloads(t *testing.T) {
+	cases := []struct {
+		name       string
+		profile    string
+		mode       string
+		effort     string
+		extra      map[string]any
+		checkField func(t *testing.T, body map[string]any)
+	}{
+		{
+			name:    "openai_compat xhigh passthrough",
+			profile: "openai_compat",
+			mode:    "on",
+			effort:  "xhigh",
+			extra:   map[string]any{"vendor_option": true},
+			checkField: func(t *testing.T, body map[string]any) {
+				if body["reasoning_effort"] != "xhigh" || body["vendor_option"] != true {
+					t.Errorf("want reasoning_effort=xhigh and vendor_option=true, got %+v", body)
+				}
+				if _, ok := body["thinking"]; ok {
+					t.Errorf("unexpected thinking object on openai_compat: %+v", body["thinking"])
+				}
+			},
+		},
+		{
+			name:    "openai_compat max passthrough",
+			profile: "openai_compat",
+			mode:    "on",
+			effort:  "max",
+			checkField: func(t *testing.T, body map[string]any) {
+				if body["reasoning_effort"] != "max" {
+					t.Errorf("want reasoning_effort=max, got %v", body["reasoning_effort"])
+				}
+			},
+		},
+		{
+			name:    "deepseek auto without effort leaves server default",
+			profile: "deepseek_compat",
+			mode:    "auto",
+			effort:  "",
+			checkField: func(t *testing.T, body map[string]any) {
+				if _, ok := body["thinking"]; ok {
+					t.Errorf("auto without effort must omit thinking, got %+v", body["thinking"])
+				}
+				if _, ok := body["reasoning_effort"]; ok {
+					t.Errorf("auto without effort must omit reasoning_effort, got %+v", body["reasoning_effort"])
+				}
+			},
+		},
+		{
+			name:    "deepseek off sends native disabled",
+			profile: "deepseek_compat",
+			mode:    "off",
+			effort:  "high",
+			checkField: func(t *testing.T, body map[string]any) {
+				th, _ := body["thinking"].(map[string]any)
+				if th["type"] != "disabled" {
+					t.Errorf("want thinking.type=disabled, got %+v", body["thinking"])
+				}
+				if _, ok := body["reasoning_effort"]; ok {
+					t.Errorf("off must omit reasoning_effort on deepseek, got %+v", body["reasoning_effort"])
+				}
+			},
+		},
+		{
+			name:    "qwen_compat on",
+			profile: "qwen_compat",
+			mode:    "on",
+			effort:  "high",
+			checkField: func(t *testing.T, body map[string]any) {
+				if body["enable_thinking"] != true || body["reasoning_effort"] != "high" {
+					t.Errorf("want enable_thinking=true and reasoning_effort=high, got %+v", body)
+				}
+			},
+		},
+		{
+			name:    "qwen_compat off",
+			profile: "qwen_compat",
+			mode:    "off",
+			effort:  "high",
+			checkField: func(t *testing.T, body map[string]any) {
+				if body["enable_thinking"] != false {
+					t.Errorf("want enable_thinking=false, got %+v", body["enable_thinking"])
+				}
+				if _, ok := body["reasoning_effort"]; ok {
+					t.Errorf("unexpected reasoning_effort when off: %+v", body["reasoning_effort"])
+				}
+			},
+		},
+		{
+			name:    "zai_compat on",
+			profile: "zai_compat",
+			mode:    "on",
+			effort:  "high",
+			checkField: func(t *testing.T, body map[string]any) {
+				th, _ := body["thinking"].(map[string]any)
+				if th["type"] != "enabled" {
+					t.Errorf("want zai thinking.type=enabled, got %+v", body["thinking"])
+				}
+			},
+		},
+		{
+			name:    "openrouter on xhigh",
+			profile: "openrouter",
+			mode:    "on",
+			effort:  "xhigh",
+			checkField: func(t *testing.T, body map[string]any) {
+				r, _ := body["reasoning"].(map[string]any)
+				if r["effort"] != "xhigh" {
+					t.Errorf("want openrouter reasoning.effort=xhigh, got %+v", body["reasoning"])
+				}
+			},
+		},
+		{
+			name:    "output_config_effort without stray reasoning_effort",
+			profile: "output_config_effort",
+			mode:    "on",
+			effort:  "high",
+			checkField: func(t *testing.T, body map[string]any) {
+				oc, _ := body["output_config"].(map[string]any)
+				if oc["effort"] != "high" {
+					t.Errorf("want output_config.effort=high, got %+v", body["output_config"])
+				}
+				if _, ok := body["reasoning_effort"]; ok {
+					t.Errorf("output_config_effort must not also emit reasoning_effort: %+v", body["reasoning_effort"])
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, background := range []bool{false, true} {
+			label := tc.name + "/agent"
+			if background {
+				label = tc.name + "/background"
+			}
+			t.Run(label, func(t *testing.T) {
+				cfg := piTestConfig(t)
+				cfg.OpenAI.Reasoning = config.OpenAIReasoningConfig{
+					Mode:               tc.mode,
+					Effort:             tc.effort,
+					Profile:            tc.profile,
+					ExtraRequestFields: tc.extra,
+				}
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var body map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+						http.Error(w, "invalid request", http.StatusBadRequest)
+						return
+					}
+					tc.checkField(t, body)
+					piReply(w, "", "", nil, "wire ok")
+				}))
+				defer server.Close()
+				cfg.OpenAI.BaseURL = server.URL + "/v1"
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				if background {
+					msg, _, err := CompleteBackgroundStepWithRuntime(ctx, cfg.AgentRuntime, cfg.OpenAI,
+						[]agent.ChatMessage{{Role: "system", Content: "test"}, {Role: "user", Content: "ok"}}, nil, 1024, zap.NewNop())
+					if err != nil || msg == nil || msg.Content != "wire ok" {
+						t.Fatalf("msg=%+v err=%v", msg, err)
+					}
+				} else {
+					res, err := RunSingleAgent(ctx, cfg, &cfg.MultiAgent, piTestAgent(cfg, nil), nil, zap.NewNop(), "", "", "ok", nil, nil, nil, nil, "test")
+					if err != nil || res == nil || res.Response != "wire ok" {
+						t.Fatalf("res=%+v err=%v", res, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestRunSingleAgentFailsOverBetweenSameModelMultiAccountKeysAndEmitsFailoverNote(t *testing.T) {
+	t.Cleanup(agentruntime.CloseIdleWorkers)
+	cfg := piTestConfig(t)
+
+	var key1Hits, key2Hits int
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if auth == "Bearer sk-account-1" {
+			key1Hits++
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"code":"insufficient_quota","message":"Account 1 quota exhausted"}}`))
+			return
+		}
+		if auth == "Bearer sk-account-2" {
+			key2Hits++
+			piReply(w, "", "", nil, "answered by backup key")
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer gateway.Close()
+
+	cfg.AI = config.AIConfig{
+		DefaultChannel: "acct-1",
+		Channels: map[string]config.AIChannelConfig{
+			"acct-1": {
+				Name:     "主账号",
+				Provider: "openai_compatible",
+				BaseURL:  gateway.URL + "/v1",
+				APIKey:   "sk-account-1",
+				Model:    "deepseek-chat",
+			},
+			"acct-2": {
+				Name:     "备用账号二",
+				Provider: "openai_compatible",
+				BaseURL:  gateway.URL + "/v1",
+				APIKey:   "sk-account-2",
+				Model:    "deepseek-chat",
+			},
+		},
+	}
+	cfg.ApplyDefaultAIChannel()
+	cfg.MultiAgent.Skills.Disable = true
+	cfg.MultiAgent.Runtime.ModelFailoverChannels = []string{"stale-deleted-channel", "备用账号二"}
+	cfg.MultiAgent.Runtime.ModelRetryMaxBackoffSec = 1
+
+	var failoverNotes []string
+	progress := func(kind, text string, _ interface{}) {
+		if kind == "pi_model_failover" {
+			failoverNotes = append(failoverNotes, text)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := RunSingleAgent(ctx, cfg, &cfg.MultiAgent, piTestAgent(cfg, nil), nil, zap.NewNop(), "", "", "Say ok", nil, nil, progress, nil, "")
+	if err != nil {
+		t.Fatalf("expected failover to second API key on same model/baseURL, got err: %v", err)
+	}
+	if res == nil || res.Response != "answered by backup key" {
+		t.Fatalf("unexpected response: %+v", res)
+	}
+	if key1Hits != 1 || key2Hits != 1 {
+		t.Fatalf("expected key1Hits=1 key2Hits=1, got key1=%d key2=%d", key1Hits, key2Hits)
+	}
+	if len(failoverNotes) != 1 || !strings.Contains(failoverNotes[0], "备用账号二") {
+		t.Fatalf("expected pi_model_failover progress event naming 备用账号二, got: %#v", failoverNotes)
+	}
+}
+
+func TestPiModelOpenCodeGoHeaders(t *testing.T) {
+	for _, cfg := range []config.OpenAIConfig{
+		{Provider: "openai_compatible", BaseURL: "https://opencode.ai/zen/go/v1", Model: "fixture"},
+		{Provider: "claude", BaseURL: "https://opencode.ai/inference/go/anthropic", Model: "fixture"},
+	} {
+		h := func(id string) map[string]string { return piModelConfig(cfg, nil, id).Headers }
+		first := h("chat-a")
+		const key = "x-opencode-session"
+		if first[key] == "" || first[key] != h("chat-a")[key] || first[key] == h("chat-b")[key] || first["User-Agent"] == "" {
+			t.Fatal("Pi model did not preserve per-conversation routing")
+		}
+		if h("")[key] == "" || h("")[key] == h("")[key] {
+			t.Fatal("one-shot calls must have separate routing IDs")
+		}
+		cfg.Headers = map[string]string{"X-OpenCode-Session": "%session_id%", "User-Agent": "fixture"}
+		if got := h("chat-a"); got[key] != "chat-a" || got["User-Agent"] != "fixture" || len(got) != 2 {
+			t.Fatal("Pi model failed to apply explicit overrides")
+		}
+		cfg.BaseURL = "https://unrelated.example.test/v1"
+		if got := h(""); len(got) != 1 || got["User-Agent"] != "fixture" {
+			t.Fatal("non-Go channel gained an automatic routing ID")
 		}
 	}
 }

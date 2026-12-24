@@ -12,6 +12,7 @@ import (
 	"cyberstrike-ai/internal/database"
 	"cyberstrike-ai/internal/deepassessment"
 	"cyberstrike-ai/internal/mcp"
+	"cyberstrike-ai/internal/project"
 	"cyberstrike-ai/internal/security"
 	"cyberstrike-ai/internal/surfaceingest"
 	"go.uber.org/zap"
@@ -162,6 +163,9 @@ func (h *AgentHandler) assessmentSurfaceSeeds(actor assessmentAssetActor, t *dee
 // tool result. It claims the execution ID before writing so each receipt is
 // parsed at most once across MCP hooks and Deep Assessment AfterTool.
 func (h *AgentHandler) IngestMCPSurface(ctx context.Context, tool, executionID, content string) {
+	if tool == "web_search" || tool == "web_fetch" {
+		return
+	} // Public research is not target discovery.
 	if h == nil || h.db == nil {
 		return
 	}
@@ -185,7 +189,10 @@ func (h *AgentHandler) IngestMCPSurface(ctx context.Context, tool, executionID, 
 			return
 		}
 	}
-	if tool == "create_asset" || tool == "update_asset" || tool == "delete_asset" || tool == "query_assets" || tool == "get_asset" {
+	if tool == "create_asset" || tool == "update_asset" || tool == "delete_asset" || tool == "query_assets" || tool == "get_asset" ||
+		tool == "get_project_scope" || tool == "list_project_facts" || tool == "get_project_fact" || tool == "search_project_facts" ||
+		tool == "upsert_project_fact" || tool == "deprecate_project_fact" || tool == "restore_project_fact" || tool == "project_credentials" ||
+		(strings.HasPrefix(tool, "asm_") && tool != "asm_list_assets") {
 		return
 	}
 	ownerID := ""
@@ -231,6 +238,15 @@ func (h *AgentHandler) ingestAssessmentSurface(actor assessmentAssetActor, t *de
 		}
 		hits, _ := deepassessment.ExtractSurface(content, seeds)
 		hits = deepassessment.WithoutExcluded(hits, h.assessmentExclusions(t))
+		if guard := h.taskExclusionGuard(t); !guard.Empty() {
+			filtered := hits[:0]
+			for _, hit := range hits {
+				if guard.CheckHostOrIP(hit.Domain) == nil && guard.CheckHostOrIP(hit.IP) == nil {
+					filtered = append(filtered, hit)
+				}
+			}
+			hits = filtered
+		}
 		created, err := h.resolveOrApplySurfaceHits(actor, t, tool, hits)
 		if err != nil {
 			return err
@@ -304,7 +320,7 @@ func (h *AgentHandler) applySurfaceHits(actor assessmentAssetActor, t *deepasses
 			SourceQuery: deepassessment.Clip(source, 500),
 			Status:      "active",
 		}
-		result, err := h.db.UpsertAssetsInProject([]*database.Asset{asset}, actor.userID, global, t.ProjectID)
+		result, err := h.db.UpsertAutomatedAssetsInProject([]*database.Asset{asset}, actor.userID, global, strings.TrimSpace(t.ProjectID))
 		if err != nil {
 			var invalid *database.AssetValidationError
 			if errors.As(err, &invalid) {
@@ -367,14 +383,8 @@ func (h *AgentHandler) assessmentAssetPreview(t *deepassessment.Task, access dat
 }
 
 func projectScopeHosts(raw string) (targets, exclude string) {
-	var payload struct {
-		Targets []string `json:"targets"`
-		Exclude []string `json:"exclude"`
-	}
-	if json.Unmarshal([]byte(strings.TrimSpace(raw)), &payload) != nil {
-		return "", ""
-	}
-	return strings.Join(payload.Targets, "\n"), strings.Join(payload.Exclude, "\n")
+	parsed := project.ParseProjectScope(raw)
+	return strings.Join(parsed.Targets, "\n"), strings.Join(parsed.Exclude, "\n")
 }
 
 func surfaceHost(hit deepassessment.SurfaceHit) string {

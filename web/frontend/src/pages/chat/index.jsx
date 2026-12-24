@@ -11,6 +11,7 @@ import { consumeAgentHandoff, peekAgentHandoff } from '../../lib/agent-handoff';
 import { useDebounced, useInterval, useLocalStorage, useResource } from '../../components/hooks';
 import { toastError, toastSuccess, toastWarning } from '../../components/ui';
 import ProjectFormModal from '../projects/project-form';
+import ArchiveLedgerDrawer from '../projects/ArchiveLedgerDrawer';
 import ActiveTasksBar, { FINAL_TASK_STATUSES } from './ActiveTasksBar';
 import ChatHeader from './ChatHeader';
 import ChatSettings from './ChatSettings';
@@ -30,6 +31,7 @@ const PAGE_SIZE = 20;
 const DEFAULT_WORKSPACE = '__none__';
 const MODE_STORAGE_KEY = 'csai-chat-agent-mode';
 const ROLE_STORAGE_KEY = 'csai-chat-role';
+const PROFILE_STORAGE_KEY = 'csai-chat-agent-profile';
 
 function chatRoleValue(value) {
     const name = typeof value === 'string' ? value.trim() : '';
@@ -78,6 +80,8 @@ export default function Page() {
     const [search, setSearch] = useState('');
     const debouncedSearch = useDebounced(search, 350);
     const [projectFilter, setProjectFilter] = useState('');
+    const [archiveFilter, setArchiveFilter] = useState('active');
+    const [ledgerTarget, setLedgerTarget] = useState(null);
     const [projectGroup, setProjectGroup] = useState(DEFAULT_WORKSPACE);
     const [groupOpen, setGroupOpen] = useState(true);
     const [page, setPage] = useState(1);
@@ -88,6 +92,8 @@ export default function Page() {
     const mode = AGENT_MODES.includes(storedMode) ? storedMode : 'single';
     const [storedRole, setStoredRole] = useLocalStorage(ROLE_STORAGE_KEY, '');
     const [roleDrafts, setRoleDrafts] = useState(() => new Map());
+    const [storedProfile, setStoredProfile] = useLocalStorage(PROFILE_STORAGE_KEY, '');
+    const [profileDrafts, setProfileDrafts] = useState(() => new Map());
     const pendingRoleRef = useRef('');
     const model = useModelPreferences(canReadConfig);
     const [hitlOpen, setHitlOpen] = useState(false);
@@ -148,11 +154,12 @@ export default function Page() {
                 offset: (page - 1) * PAGE_SIZE,
                 search: debouncedSearch || undefined,
                 project_id: projectGroup,
-                group_by_project: 1
+                group_by_project: 1,
+                ...(archiveFilter === 'archived' ? { archived: 'true' } : {})
             }, { signal })),
-            projectGroup, page, search: debouncedSearch
+            projectGroup, page, search: debouncedSearch, archiveFilter
         }),
-        [page, debouncedSearch, projectGroup]
+        [page, debouncedSearch, projectGroup, archiveFilter]
     );
 
     const reloadConversations = useRef(conversations.reload);
@@ -160,6 +167,11 @@ export default function Page() {
 
     const projectsResource = useResource(({ signal } = {}) => api.get('/projects', { limit: 200 }, { signal }), []);
     const rolesResource = useResource(({ signal } = {}) => api.get('/roles', null, { signal }), [canReadRoles], { skip: !canReadRoles });
+    const profilesResource = useResource(({ signal } = {}) => api.get('/multi-agent/profiles', null, { signal }), [canExecute], { skip: !canExecute });
+    const agentProfiles = useMemo(
+        () => (Array.isArray(profilesResource.data?.profiles) ? profilesResource.data.profiles : []),
+        [profilesResource.data]
+    );
     const projects = useMemo(() => (
         Array.isArray(projectsResource.data?.projects) ? projectsResource.data.projects : []
     ), [projectsResource.data]);
@@ -184,7 +196,9 @@ export default function Page() {
     };
 
     const groups = Array.isArray(conversations.data?.projectGroups) ? conversations.data.projectGroups : [];
-    const currentGroup = conversations.data?.projectGroup === projectGroup && conversations.data?.search === debouncedSearch;
+    const currentGroup = conversations.data?.projectGroup === projectGroup
+        && conversations.data?.search === debouncedSearch
+        && conversations.data?.archiveFilter === archiveFilter;
     const currentPage = currentGroup && conversations.data?.page === page;
     const listItems = currentPage && Array.isArray(conversations.data.conversations) ? conversations.data.conversations : [];
     const groupTotal = currentGroup ? conversations.data.total || 0 : 0;
@@ -453,8 +467,47 @@ export default function Page() {
 
     const clearSelection = useCallback(() => setDetail(EMPTY_DETAIL), []);
 
+    // 新建对话默认先进入本地草稿态，发出第一条消息时再由后端创建会话，避免残留空会话。
+    const startNewChat = useCallback(() => {
+        clearSelection();
+        setSearchParams({}, { replace: true });
+        setSidebarOpen(false);
+    }, [clearSelection, setSearchParams]);
+
+    const [knownConversations, setKnownConversations] = useState(() => new Map());
+    useEffect(() => {
+        const incoming = [];
+        if (Array.isArray(conversations.data?.conversations)) incoming.push(...conversations.data.conversations);
+        if (detail.conversation?.id) incoming.push(detail.conversation);
+        if (!incoming.length) return;
+        setKnownConversations(previous => {
+            let next = null;
+            for (const item of incoming) {
+                if (!item?.id) continue;
+                const entry = {
+                    title: item.title || '',
+                    projectId: item.projectId || '',
+                    updatedAt: item.updatedAt || item.createdAt || ''
+                };
+                const existing = (next || previous).get(item.id);
+                if (!existing
+                    || existing.title !== entry.title
+                    || existing.projectId !== entry.projectId
+                    || (entry.updatedAt && existing.updatedAt !== entry.updatedAt)) {
+                    if (!next) next = new Map(previous);
+                    next.set(item.id, {
+                        ...entry,
+                        updatedAt: entry.updatedAt || existing?.updatedAt || ''
+                    });
+                }
+            }
+            return next || previous;
+        });
+    }, [conversations.data, detail.conversation]);
+
     const {
-        createConversation, renameConversation, togglePin, deleteConversation, batchDelete, deleteTurn
+        createConversation, renameConversation, togglePin, toggleArchive,
+        deleteConversation, batchDelete, batchArchive, deleteTurn
     } = useConversationActions({
         t,
         conversationRef,
@@ -535,7 +588,7 @@ export default function Page() {
             try {
                 const payload = await api.post('/chat-uploads', form);
                 const absolutePath = String(payload?.absolutePath || '').trim();
-                if (!absolutePath) throw new Error('服务端未返回文件路径');
+                if (!absolutePath) throw new Error(t('chat.missingPath'));
                 updateAttachments(prev => prev.map(item => (
                     item.id === entry.id ? { ...item, serverPath: absolutePath, uploading: false, error: false } : item
                 )));
@@ -572,6 +625,25 @@ export default function Page() {
         });
     }, [conversationId, setStoredRole]);
 
+    // 编排配置（主代理）：按对话保存；只在与当前编排模式一致时生效，切换模式即回到该模式的默认编排器。
+    const hasProfileDraft = profileDrafts.has(conversationId);
+    const rawProfile = hasProfileDraft
+        ? profileDrafts.get(conversationId)
+        : (savedConversation ? savedConversation.agentProfile || '' : (conversationId ? '' : storedProfile || ''));
+    const agentProfile = mode !== 'single' && rawProfile
+        && agentProfiles.some(item => item.id === rawProfile && item.mode === mode) ? rawProfile : '';
+    // 编排配置列表未加载时不发送该字段，避免误清除对话已保存的选择。
+    const agentProfileRequest = profilesResource.data ? agentProfile : undefined;
+    const changeProfile = useCallback(value => {
+        const next = typeof value === 'string' ? value : '';
+        setStoredProfile(next);
+        setProfileDrafts(previous => {
+            const drafts = new Map(previous);
+            drafts.set(conversationId, next);
+            return drafts;
+        });
+    }, [conversationId, setStoredProfile]);
+
     const submit = useCallback(() => {
         if (!canWrite || !canExecute || sending || backgroundRunning || checkingRun || projectSaving || model.waitingForChannel || !roleResolved) return;
         const text = draft.trim();
@@ -607,12 +679,13 @@ export default function Page() {
             message,
             attachments: ready,
             mode,
+            agentProfile: agentProfileRequest,
             projectId: newProjectId,
             role,
             ...model.request,
             hitl: !conversationId && canDecideHitl ? draftHitl || undefined : undefined
         });
-    }, [attachments, backgroundRunning, canWrite, canExecute, canDecideHitl, checkingRun, conversationId, draft, draftHitl, mode, model, newProjectId, projectSaving, resetRun, role, roleResolved, run, sending, t, updateComposer]);
+    }, [agentProfileRequest, attachments, backgroundRunning, canWrite, canExecute, canDecideHitl, checkingRun, conversationId, draft, draftHitl, mode, model, newProjectId, projectSaving, resetRun, role, roleResolved, run, sending, t, updateComposer]);
 
     // 漏洞页创建复测分支后跳转过来：自动发出服务端已解析的复测提示词（一键执行）。
     const retestAutoSentRef = useRef(new Set());
@@ -651,8 +724,8 @@ export default function Page() {
             ]
         } : prev);
         resetRun();
-        run.send({ message, mode, role, ...model.request });
-    }, [conversationId, detail.conversation, detail.error, sending, backgroundRunning, checkingRun,
+        run.send({ message, mode, agentProfile: agentProfileRequest, role, ...model.request });
+    }, [agentProfileRequest, conversationId, detail.conversation, detail.error, sending, backgroundRunning, checkingRun,
         roleResolved, canWrite, canExecute, mode, model, resetRun, role, run, t, updateComposer]);
 
     // 插件平台等功能页一键交接给 CSAI Agent：打开新对话时自动发出或回填任务提示词。
@@ -681,6 +754,7 @@ export default function Page() {
             run.send({
                 message,
                 mode,
+                agentProfile: agentProfileRequest,
                 projectId: newProjectId,
                 role,
                 ...model.request,
@@ -689,7 +763,7 @@ export default function Page() {
             return;
         }
         updateComposer('', current => ({ ...current, draft: message }));
-    }, [conversationId, sending, backgroundRunning, checkingRun, model, roleResolved,
+    }, [agentProfileRequest, conversationId, sending, backgroundRunning, checkingRun, model, roleResolved,
         canWrite, canExecute, canDecideHitl, draftHitl, mode, newProjectId, resetRun, role, run, updateComposer]);
 
     // 手动打开复测分支或自动发送被中断时：把服务端保存的 pending_prompt 回填输入框。
@@ -723,20 +797,33 @@ export default function Page() {
     }, [conversation, conversationId, groupOpen, openGroup, projectFilter, projectGroup]);
 
     const defaultTotal = groups.find(group => !group.projectId)?.total || 0;
-    const workspaceGroups = [
-        { id: DEFAULT_WORKSPACE, title: t('chat.defaultWorkspace', null, '默认工作区'), total: defaultTotal },
-        ...groups.filter(group => group.projectId).map(group => ({
-            id: group.projectId,
-            title: projects.find(project => project.id === group.projectId)?.name || t('chat.boundProject', null, '已绑定项目'),
-            total: group.total,
-            projectId: group.projectId
-        }))
-    ];
+    // 分组顺序沿用后端按组内最新活跃时间 MAX(updated_at) 倒序返回的结果；默认工作区为空时隐藏。
+    const workspaceGroups = groups.map(group => (group.projectId ? {
+        id: group.projectId,
+        title: projects.find(project => project.id === group.projectId)?.name || t('chat.boundProject', null, '已绑定项目'),
+        total: group.total,
+        projectId: group.projectId
+    } : {
+        id: DEFAULT_WORKSPACE,
+        title: t('chat.defaultWorkspace', null, '默认工作区'),
+        total: group.total
+    }));
+    if (!groups.some(group => !group.projectId)) {
+        workspaceGroups.unshift({ id: DEFAULT_WORKSPACE, title: t('chat.defaultWorkspace', null, '默认工作区'), total: defaultTotal });
+    }
+    const visibleGroups = workspaceGroups.filter(group => group.id !== DEFAULT_WORKSPACE || group.total > 0);
+
+    useEffect(() => {
+        if (conversations.loading || conversationId || projectFilter) return;
+        if (projectGroup === DEFAULT_WORKSPACE && defaultTotal === 0 && visibleGroups.length > 0) {
+            openGroup(visibleGroups[0].id);
+        }
+    }, [conversationId, conversations.loading, defaultTotal, openGroup, projectFilter, projectGroup, visibleGroups]);
 
     const sidebar = (
         <ConversationList
             items={groupOpen ? listItems : []}
-            groups={workspaceGroups.filter(group => !projectFilter || group.id === projectFilter)}
+            groups={visibleGroups.filter(group => !projectFilter || group.id === projectFilter)}
             expandedGroup={groupOpen ? projectGroup : ''}
             groupTotal={groupTotal}
             onToggleGroup={id => {
@@ -752,20 +839,37 @@ export default function Page() {
             projectId={projectFilter}
             onProjectChange={value => { setProjectFilter(value || ''); openGroup(value || DEFAULT_WORKSPACE); }}
             projects={projects}
+            archiveFilter={archiveFilter}
+            onArchiveFilterChange={next => { setArchiveFilter(next); setPage(1); }}
             page={page}
             pageSize={PAGE_SIZE}
             onPageChange={setPage}
             selectedId={conversationId}
             onSelect={selectConversation}
-            onCreate={createConversation}
+            onCreate={startNewChat}
             onRename={renameConversation}
             onPin={togglePin}
+            onToggleArchive={toggleArchive}
+            onOpenLedger={item => setLedgerTarget(item)}
             onDelete={deleteConversation}
             onBatchDelete={batchDelete}
+            onBatchArchive={(ids, opts) => batchArchive(ids, {
+                ...opts,
+                projectId: projectGroup !== DEFAULT_WORKSPACE ? projectGroup : newProjectId,
+                aiChannelId: model.channel || undefined
+            })}
             canWrite={canWrite}
+            canWriteProject={canCreateProject}
             canDelete={canDelete}
+            activeTasks={activeTasks}
+            knownConversations={knownConversations}
         />
     );
+
+    const activeProjectId = conversationId ? (conversation?.projectId || '') : newProjectId;
+    const conversationProjectName = activeProjectId
+        ? (projects.find(project => project.id === activeProjectId)?.name || '')
+        : '';
 
     const retryDetail = useCallback(() => (
         conversationId ? loadDetail(conversationId, { force: true }) : null
@@ -776,12 +880,17 @@ export default function Page() {
             {!narrow && <aside className="chat-sidebar">{sidebar}</aside>}
             <section className="chat-main">
                 <ChatHeader
+                    projectName={conversationProjectName}
                     conversation={conversation}
                     mode={mode}
                     hitlCount={hitlPending.length}
                     conversationId={conversationId}
                     narrow={narrow}
                     onToggleSidebar={() => setSidebarOpen(true)}
+                    canWrite={canWrite}
+                    canWriteProject={canCreateProject}
+                    onToggleArchive={toggleArchive}
+                    onOpenLedger={item => setLedgerTarget(item)}
                     onRefresh={() => {
                         reloadActiveTasks.current?.({ silent: true, force: true });
                         reloadConversations.current?.();
@@ -812,27 +921,29 @@ export default function Page() {
                     />
                     {plan.running && plan.total > 0 && (
                         <div className="chat-plan-strip">
-                            <Text size="small">{t('chat.planTasks', null, '执行计划')}</Text>
-                            <Progress
-                                percent={Math.round((Number(plan.completed || 0) / Math.max(1, Number(plan.total))) * 100)}
-                                showInfo={false}
-                                size="small"
-                                className="chat-plan-strip-bar"
-                            />
-                            <Text size="small" type="tertiary">
-                                {plan.completed}/{plan.total}
-                                {plan.activeStep ? ` · ${t('chat.planStep', { step: plan.activeStep }, `第 ${plan.activeStep} 步`)}` : ''}
-                            </Text>
-                            <Button
-                                size="small"
-                                theme="borderless"
-                                onClick={() => {
-                                    refreshPlan();
-                                    setPlanOpen(true);
-                                }}
-                            >
-                                {t('chat.planDetails', null, '详情')}
-                            </Button>
+                            <div className="chat-plan-pill">
+                                <span className="chat-plan-dot" aria-hidden="true" />
+                                <span className="chat-plan-text">
+                                    {t('chat.planTasks', null, '执行计划')} {plan.completed}/{plan.total}
+                                    {plan.activeStep ? ` · ${t('chat.planStep', { step: plan.activeStep }, `第 ${plan.activeStep} 步`)}` : ''}
+                                </span>
+                                <Progress
+                                    percent={Math.round((Number(plan.completed || 0) / Math.max(1, Number(plan.total))) * 100)}
+                                    showInfo={false}
+                                    size="small"
+                                    className="chat-plan-strip-bar"
+                                />
+                                <button
+                                    type="button"
+                                    className="chat-plan-detail"
+                                    onClick={() => {
+                                        refreshPlan();
+                                        setPlanOpen(true);
+                                    }}
+                                >
+                                    {t('chat.planDetails', null, '详情')}
+                                </button>
+                            </div>
                         </div>
                     )}
                     {lastEvents.length > 0 && !live && (
@@ -864,6 +975,9 @@ export default function Page() {
                         canExecute={canExecute}
                         mode={mode}
                         onModeChange={value => setStoredMode(AGENT_MODES.includes(value) ? value : 'single')}
+                        agentProfile={agentProfile}
+                        agentProfiles={agentProfiles}
+                        onAgentProfileChange={changeProfile}
                         projectId={conversationId ? conversation?.projectId || '' : newProjectId}
                         onProjectChange={changeProject}
                         onCreateProject={canCreateProject && canWrite && !projectsResource.loading
@@ -881,9 +995,25 @@ export default function Page() {
                         onPickFiles={uploadFiles}
                         onRemoveAttachment={removeAttachment}
                         uploading={attachments.filter(item => item.uploading).length}
+                        archived={Boolean(conversationId && conversation?.archived)}
+                        onRestore={conversation ? () => toggleArchive(conversation) : undefined}
                     />
                 </div>
             </section>
+            <ArchiveLedgerDrawer
+                visible={Boolean(ledgerTarget)}
+                conversation={ledgerTarget}
+                defaultProjectId={ledgerTarget?.projectId || newProjectId || ''}
+                projects={projects}
+                aiChannelId={model.channel || ''}
+                onClose={() => setLedgerTarget(null)}
+                onCompleted={() => {
+                    conversations.reload();
+                    if (ledgerTarget?.id && ledgerTarget.id === conversationId) {
+                        void loadDetail(conversationId, { silent: true, force: true });
+                    }
+                }}
+            />
             {projectFormOpen && (
                 <ProjectFormModal
                     visible

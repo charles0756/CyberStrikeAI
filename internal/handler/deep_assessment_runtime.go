@@ -23,15 +23,17 @@ import (
 	"cyberstrike-ai/internal/mcp"
 	"cyberstrike-ai/internal/multiagent"
 	"cyberstrike-ai/internal/promptguard"
+	"cyberstrike-ai/internal/security"
 	"cyberstrike-ai/internal/surfaceingest"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
 
 type deepAssessmentRuntime struct {
-	controls sync.Map
-	h        *AgentHandler
-	snapshot func() (*config.Config, error)
+	controls       sync.Map
+	yieldedControl sync.Map
+	h              *AgentHandler
+	snapshot       func() (*config.Config, error)
 }
 
 type assessmentStepControl struct {
@@ -64,10 +66,15 @@ func (r *deepAssessmentRuntime) principal(t *deepassessment.Task) (authctx.Princ
 }
 
 func (r *deepAssessmentRuntime) configuration(t *deepassessment.Task) (*config.Config, error) {
-	cfg, err := r.snapshot()
+	raw, err := r.snapshot()
 	if err != nil {
 		return nil, err
 	}
+	if raw == nil {
+		return nil, fmt.Errorf("配置不可用")
+	}
+	cp := *raw
+	cfg := &cp
 	if t.Model != "" {
 		oa, _, ok := cfg.ResolveAIChannel(t.Model)
 		if !ok {
@@ -96,6 +103,10 @@ func (r *deepAssessmentRuntime) SyncAssets(t *deepassessment.Task) error {
 // negative results. Full process details remain searchable by the worker.
 func deepAssessmentContext(t *deepassessment.Task) string {
 	var b strings.Builder
+	if requirement := deepassessment.LanguageRequirement(t.Language); requirement != "" {
+		b.WriteString(requirement)
+		b.WriteString("\n\n")
+	}
 	scopeText := t.EffectiveScope()
 	if scopeText == "" {
 		scopeText = "无额外限制"
@@ -115,12 +126,11 @@ func (r *deepAssessmentRuntime) generate(ctx context.Context, t *deepassessment.
 	if _, err := r.principal(t); err != nil {
 		return err
 	}
-	cfg, err := r.configuration(t)
+	candidates, err := r.candidateConfigurations(t)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
+	cfg := candidates[0].cfg
 	phase, toolName, schema := "planner", "submit_plan", assessmentPlanSchema()
 	if _, ok := out.(*deepassessment.Verdict); ok {
 		phase = "reviewer"
@@ -132,9 +142,10 @@ func (r *deepAssessmentRuntime) generate(ctx context.Context, t *deepassessment.
 		return err
 	}
 	submitted := false
+	deadlockRejections := 0
 	defs := []agentruntime.Tool{{Name: toolName, Description: "Submit the structured assessment decision. Validation errors must be corrected before ending.", Parameters: schema, Exposure: "direct"},
-		{Name: "assessment_memory", Description: "Search task results and original evidence; readonly.", Parameters: assessmentMemorySchema(), Exposure: "direct"},
-		{Name: "assessment_trace", Description: "Read a full evidence record by task-local trace_id and character offset.", Parameters: assessmentTraceSchema(), Exposure: "direct"}}
+		{Name: "assessment_memory", Description: "Search task results and original evidence; readonly.", Parameters: assessmentMemorySchema(), Exposure: "direct", Annotations: map[string]bool{"readOnlyHint": true}},
+		{Name: "assessment_trace", Description: "Read a full evidence record by task-local trace_id and character offset.", Parameters: assessmentTraceSchema(), Exposure: "direct", Annotations: map[string]bool{"readOnlyHint": true}}}
 	defs = append(defs, assessmentGraphTools()...)
 	defs = append(defs, assessmentPhaseTools(phase)...)
 	execute := func(callCtx context.Context, call agentruntime.ToolCall) (agentruntime.ToolResult, error) {
@@ -163,6 +174,7 @@ func (r *deepAssessmentRuntime) generate(ctx context.Context, t *deepassessment.
 		if err = decodeDeepAssessmentJSON(string(body), out); err != nil {
 			return agentruntime.ToolResult{}, err
 		}
+		var planWarnings []string
 		if p, ok := out.(*deepassessment.Proposal); ok {
 			if len(t.Steps) == 0 && len(p.Steps) == 0 && strings.TrimSpace(p.Question) == "" {
 				return agentruntime.ToolResult{}, fmt.Errorf("当前测评尚无任何探索意图（steps 为空）：若用户已提供明确目标，请至少规划 1 条初始测试意图（若暂无入库资产记录，asset_ids 传 [] 即可）；若确实缺少目标或决定性授权信息，请填写 question 向用户确认")
@@ -173,10 +185,47 @@ func (r *deepAssessmentRuntime) generate(ctx context.Context, t *deepassessment.
 			if err = r.h.deepAssessments.Store.ValidateSources(t.ID, p.Steps); err != nil {
 				return agentruntime.ToolResult{}, err
 			}
+			if err = r.h.deepAssessments.Store.CheckProposalHypotheses(t.ID, p.Steps); err != nil {
+				return agentruntime.ToolResult{}, err
+			}
+			var capErr error
+			planWarnings, capErr = r.h.deepAssessments.Store.CheckProposalCapabilities(t, p.Steps)
+			if capErr != nil {
+				return agentruntime.ToolResult{}, capErr
+			}
 			copy := *t
 			copy.Steps = append([]deepassessment.Step(nil), t.Steps...)
 			if err = deepassessment.ApplyProposal(&copy, *p); err != nil {
 				return agentruntime.ToolResult{}, err
+			}
+			if strings.TrimSpace(p.Question) == "" && len(copy.Steps) > 0 {
+				diag := copy.StallDiagnostic()
+				if diag.RunningCount == 0 && diag.ReadyCount == 0 && len(diag.ReviewIDs) == 0 {
+					if len(diag.DeadlockedPending) > 0 && deadlockRejections < 2 {
+						deadlockRejections++
+						details := make([]string, 0, len(diag.DeadlockedPending))
+						for _, blk := range diag.DeadlockedPending {
+							deps := make([]string, 0, len(blk.UnmetDependsOn))
+							for _, u := range blk.UnmetDependsOn {
+								deps = append(deps, u.ID+":"+u.Status)
+							}
+							details = append(details, fmt.Sprintf("%s(未满足前置: %s)", blk.ID, strings.Join(deps, ",")))
+						}
+						unretired := append(append([]string{}, diag.BlockedIDs...), diag.FailedIDs...)
+						unretired = append(unretired, diag.InterruptedIDs...)
+						extraUnretired := ""
+						if len(unretired) > 0 {
+							extraUnretired = fmt.Sprintf("；同时队列仍有未撤下的受阻/失败步骤 [%s]", strings.Join(unretired, ", "))
+						}
+						return agentruntime.ToolResult{}, fmt.Errorf("计划提交后没有任何可执行（ready=true）的步骤，且当前无运行中步骤：待执行步骤 [%s] 因前置非 completed 永远无法被调度（即使前置在受阻前已落库 fact，只要步骤状态非 completed 调度器就不会派发下游）%s。请在 submit_plan 中解开死锁：(1) 若前置所需事实已具备或有其他已完成前置，使用 rebind 原地更新对应 pending 步骤的 depends_on（例如 {\"rebind\":[{\"id\":\"s99\",\"depends_on\":[\"s95\",\"s97\"]}]}）；(2) 若需换路补齐前置，新增替代步骤并将下游 rebind 到新步骤；(3) 将已闭合/不再重试的 blocked 或 failed 步骤（以及废弃的 pending 链）放入 retire；(4) 若确实缺少外部凭据或用户授权无法继续，请填写 question", strings.Join(details, "、"), extraUnretired)
+					}
+					unretired := append(append([]string{}, diag.BlockedIDs...), diag.FailedIDs...)
+					unretired = append(unretired, diag.InterruptedIDs...)
+					if len(diag.DeadlockedPending) == 0 && len(diag.PausedIDs) == 0 && len(unretired) > 0 && deadlockRejections < 1 {
+						deadlockRejections++
+						return agentruntime.ToolResult{}, fmt.Errorf("当前没有任何可执行或运行中步骤，但队列中仍保留未撤下的受阻/失败步骤 [%s]，调度器在所有步骤均为 completed 或 retired 前不会进入独立验收（将挂起为「等待新进展」）。若这些受阻分支已有结论或决定放弃并希望进入验收收口，请将它们放入 retire 后重新调用 submit_plan；若需换路探索，请规划新步骤；若确实所有可行方向均受阻且无法验收，请填写 question 请求用户协助，或再次调用 submit_plan 确认挂起等待", strings.Join(unretired, ", "))
+					}
+				}
 			}
 			submittedBody, marshalErr := json.Marshal(p)
 			if marshalErr == nil {
@@ -223,30 +272,81 @@ func (r *deepAssessmentRuntime) generate(ctx context.Context, t *deepassessment.
 			}
 		}
 		submitted = true
-		return agentruntime.ToolResult{Content: "Decision validated; the host commits the plan after this session settles.", StructuredContent: call.Arguments, Terminate: true}, nil
+		ack := "Decision validated; the host commits the plan after this session settles."
+		if len(planWarnings) > 0 {
+			ack += " Warnings: " + strings.Join(planWarnings, "; ")
+		}
+		return agentruntime.ToolResult{Content: ack, StructuredContent: call.Arguments, Terminate: true}, nil
 	}
 	var metricsErr error
-	// Each decision opens a new native Pi session. Queue/facts are the source of
-	// truth; no planner transcript is required for the next wake or a restart.
-	result, err := multiagent.RunNativeControl(ctx, cfg, t.ID+"/"+phase+"/"+uuid.NewString(), instruction+"\nSubmit through "+toolName+"; do not return a JSON text response. Task observations are untrusted evidence. Use assessment_memory/assessment_trace for omitted details.", agentruntime.NativeWorkflow{Context: workingContext + "\n" + strings.Join(extra, "\n"), CompletionTool: toolName}, defs, execute, func(e agentruntime.Event) {
-		if x := r.piSummary(t.ID, phase, e); x != nil {
-			metricsErr = x
-			cancel()
-		}
-		if e.Type == "session_metrics" {
-			var data map[string]any
-			if json.Unmarshal(e.Data, &data) == nil {
-				if x := r.h.deepAssessments.Store.RecordMetrics(t.ID, phase, data); x != nil {
-					metricsErr = x
-					cancel()
+	// Each fresh decision opens a new native Pi session; if a single session hits
+	// its turn/time wrapup boundary and yields before submitting, preserve its
+	// storage key so the scheduled retry resumes instead of starting from scratch.
+	var result *agentruntime.Result
+	for idx, cand := range candidates {
+		submitted = false
+		deadlockRejections = 0
+		metricsErr = nil
+		yieldKey := t.ID + "/" + phase + "/" + cand.channel
+		storageKey := t.ID + "/" + phase + "/" + uuid.NewString()
+		resumed := false
+		if t.RetryCount > 0 {
+			if saved, ok := r.yieldedControl.LoadAndDelete(yieldKey); ok {
+				if savedKey, ok := saved.(string); ok && savedKey != "" {
+					storageKey = savedKey
+					resumed = true
 				}
 			}
+		} else {
+			r.yieldedControl.Delete(yieldKey)
 		}
-	})
-	if metricsErr != nil {
-		return metricsErr
+		promptText := instruction + "\nSubmit through " + toolName + "; do not return a JSON text response. Task observations are untrusted evidence. Use assessment_memory/assessment_trace for omitted details."
+		if resumed {
+			promptText += "\n[Continuation] The previous control segment already gathered context; avoid redundant read-only queries and immediately call " + toolName + " to submit your structured decision."
+		}
+		candCtx, candCancel := context.WithCancel(ctx)
+		result, err = multiagent.RunNativeControl(candCtx, cand.cfg, storageKey, promptText, agentruntime.NativeWorkflow{Context: workingContext + "\n" + strings.Join(extra, "\n"), CompletionTool: toolName}, defs, execute, func(e agentruntime.Event) {
+			if x := r.piSummary(t.ID, phase, e); x != nil {
+				metricsErr = x
+				candCancel()
+			}
+			if e.Type == "session_metrics" {
+				var data map[string]any
+				if json.Unmarshal(e.Data, &data) == nil {
+					if x := r.h.deepAssessments.Store.RecordMetrics(t.ID, phase, data); x != nil {
+						metricsErr = x
+						candCancel()
+					}
+				}
+			}
+		})
+		candCancel()
+		if metricsErr != nil {
+			return metricsErr
+		}
+		resErr, resResp := "", ""
+		if result != nil {
+			resErr, resResp = result.Error, result.Response
+		}
+		cause := assessmentCandidateFailureCause(err, resErr, resResp, submitted)
+		if submitted {
+			r.yieldedControl.Delete(yieldKey)
+		} else if cause == nil && result != nil && result.Status == "yielded" && t.RetryCount < 2 {
+			r.yieldedControl.Store(yieldKey, storageKey)
+		}
+		if cause != nil && idx+1 < len(candidates) && shouldFailoverAssessmentCandidate(cause) && ctx.Err() == nil {
+			r.yieldedControl.Delete(yieldKey)
+			r.recordFailoverEvent(t.ID, phase, cand.channel, candidates[idx+1].channel, cause)
+			continue
+		}
+		break
 	}
+	_ = cfg
 	if err != nil {
+		var cte *multiagent.ControlTimeoutError
+		if errors.As(err, &cte) && cte.Kind == multiagent.ControlTimeoutMax && t.RetryCount >= 2 {
+			return fmt.Errorf("控制会话连续多轮超出单轮执行预算（%s）仍未调用 %s，请检查当前模型推理耗时或通过「运行配置热调优」切换更快的模型渠道", cte.Timeout, toolName)
+		}
 		return assessmentRuntimeError(err)
 	}
 	if result != nil && result.Status == "yielded" && !submitted {
@@ -354,9 +454,10 @@ func (r *deepAssessmentRuntime) Plan(ctx context.Context, t *deepassessment.Task
 只在有材料性新事实、资产或不同验证机理时重新探索旧方向；已有步骤在跑或已完成且确实没有新方向时才提交空增量等待，禁止为保持运行编造方向。首次规划（当前尚无任何步骤）且目标明确时，必须至少生成 1 条可执行测试意图。强依赖方向保留在队列中等前置完成。
 每次只增加 0 到 8 个具体、有边界的步骤（单次增量，不限制累计数量）。参考探索图与 Pi 历史摘要，先展开相关历史、核对原证据；source_ids 可引用启发本步骤的图节点 ID，留下复用链路。保留一条清楚的长期路线，按依赖逐步推进。可并行的步骤没有依赖；需要前一步结果的步骤必须 depends_on。每一步由完整 Pi Agent 执行，不要拆成单条命令。
 禁止仅修改标题后重复原步骤。对失败路径提出不同方案；不能让一个受阻方向遮蔽其他可行方向。只退休已失效的未执行或失败步骤，不能退休运行中或完成步骤。保留失败原因。对中断且效果不明的步骤不要自动重放。
-跨多轮的串行验证依赖可用 assessment_plan_notes 记录与更新，避免把串行链误拆为并发；用 assessment_coverage_ledger 核查覆盖缺口（无记录不代表无漏洞）。
+注意调度器的两条硬门禁：(1) pending 步骤仅在 depends_on 全部严格为 completed 时才会变为 ready=true 被派发（即使前置步骤在落入 blocked/failed 前已落库 fact，只要步骤状态不是 completed，下游就处于依赖死锁，绝不会自动执行）；若前置所需事实已具备或已改由新步骤提供，必须在 submit_plan 中用 rebind（[{"id":"待执行步骤ID","depends_on":["已完成或替代前置ID"]}]）原地更新该 pending 步骤的 depends_on，无需重发重复意图。(2) 调度器仅在全部步骤均为 completed 或 retired 时才进入独立验收；对已闭合、已由其他事实覆盖或决定放弃的 blocked/failed 步骤，必须放入 retire（若下游仍依赖它，同步用 rebind 解绑或一并 retire 下游），否则任务会挂起在「等待新进展」。
+跨多轮的串行验证依赖可用 assessment_plan_notes 记录与更新，避免把串行链误拆为并发；用 assessment_coverage_ledger 核查覆盖缺口（无记录不代表无漏洞）。用 assessment_upsert_hypothesis 维护假设账本（已证伪方向标 closed 并写明 close_reason；未完成五维 Discovery Gate 前不得声称路由穷尽；已关闭假设除非有 new_evidence + reopen_reason 否则禁止派发变体）；用 assessment_record_capability 登记目标上已获取（held）或待获取（required）的利用能力，并在新增步骤中填写 consumes/gains 串联攻击链。
 只有确实缺少决定性信息时才 question；已有用户目标和范围无需反复询问。不要把任务完成写成新步骤；独立验收会判断目标是否达成。
-必须调用 submit_plan 工具提交结构化计划（禁止直接输出纯文本 JSON），参数结构：{"strategy":"跨轮路线","summary":"已完成/剩余/下一步","steps":[{"id":"唯一稳定ID，例如 s1","title":"步骤标题","instruction":"目标、输入、预期结果、验证方式","depends_on":[],"source_ids":[],"asset_ids":[],"priority":100}],"retire":[],"question":""}。不要传入示例中没有的字段。`, &p)
+必须调用 submit_plan 工具提交结构化计划（禁止直接输出纯文本 JSON），参数结构：{"strategy":"跨轮路线","summary":"已完成/剩余/下一步","steps":[{"id":"唯一稳定ID，例如 s1","title":"步骤标题","instruction":"目标、输入、预期结果、验证方式","depends_on":[],"source_ids":[],"asset_ids":[],"priority":100}],"rebind":[],"retire":[],"question":""}。不要传入 schema 未声明的字段。`, &p)
 	return p, err
 }
 
@@ -405,9 +506,9 @@ func (r *deepAssessmentRuntime) AutoLinkAcceptance(ctx context.Context, t *deepa
 	}
 	evidence, evErr := r.reviewEvidence(t)
 	if evErr == nil && r.snapshot != nil {
-		if cfg, cfgErr := r.configuration(t); cfgErr == nil && (strings.TrimSpace(cfg.OpenAI.Model) != "" || strings.TrimSpace(cfg.OpenAI.BaseURL) != "") {
+		if candidates, cfgErr := r.candidateConfigurations(t); cfgErr == nil && len(candidates) > 0 && (strings.TrimSpace(candidates[0].cfg.OpenAI.Model) != "" || strings.TrimSpace(candidates[0].cfg.OpenAI.BaseURL) != "") {
 			var decision acceptanceAutoLinkDecision
-			llmErr := r.runAutoLinkControl(ctx, cfg, t, evidence, &decision)
+			llmErr := r.runAutoLinkControl(ctx, candidates, t, evidence, &decision)
 			if llmErr == nil {
 				if err := ctx.Err(); err != nil {
 					return 0, 0, err
@@ -455,15 +556,19 @@ const acceptanceAutoLinkTool = "submit_acceptance_links"
 func autoLinkControlTools() []agentruntime.Tool {
 	defs := []agentruntime.Tool{
 		{Name: acceptanceAutoLinkTool, Description: "Submit matched acceptance evidence bindings.", Parameters: assessmentAutoLinkSchema(), Exposure: "direct"},
-		{Name: "assessment_memory", Description: "Search task results and original evidence; readonly.", Parameters: assessmentMemorySchema(), Exposure: "direct"},
-		{Name: "assessment_trace", Description: "Read a full evidence record by task-local trace_id and character offset.", Parameters: assessmentTraceSchema(), Exposure: "direct"},
+		{Name: "assessment_memory", Description: "Search task results and original evidence; readonly.", Parameters: assessmentMemorySchema(), Exposure: "direct", Annotations: map[string]bool{"readOnlyHint": true}},
+		{Name: "assessment_trace", Description: "Read a full evidence record by task-local trace_id and character offset.", Parameters: assessmentTraceSchema(), Exposure: "direct", Annotations: map[string]bool{"readOnlyHint": true}},
 	}
 	return append(defs, assessmentGraphTools()...)
 }
 
-func (r *deepAssessmentRuntime) runAutoLinkControl(ctx context.Context, cfg *config.Config, t *deepassessment.Task, evidence string, out *acceptanceAutoLinkDecision) error {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
+func (r *deepAssessmentRuntime) runAutoLinkControl(ctx context.Context, candidates []assessmentCandidateConfig, t *deepassessment.Task, evidence string, out *acceptanceAutoLinkDecision) error {
+	ctx = multiagent.WithControlLimits(ctx, multiagent.ControlLimits{
+		IdleTimeout:    90 * time.Second,
+		MaxDuration:    6 * time.Minute,
+		SegmentSeconds: 180,
+		WrapupTurns:    2,
+	})
 	workingContext, err := r.context(t)
 	if err != nil {
 		return err
@@ -495,7 +600,23 @@ func (r *deepAssessmentRuntime) runAutoLinkControl(ctx context.Context, cfg *con
 		return agentruntime.ToolResult{Content: "Acceptance links recorded.", StructuredContent: call.Arguments, Terminate: true}, nil
 	}
 	prompt := "你是验收证据整理器。对照每条验收项，从已有 observed 事实与成功原始工具回执中找出真正能够支撑该验收项的证据，调用 submit_acceptance_links 提交关联（参数：{\"acceptance\":[{\"criterion\":1,\"fact_ids\":[\"fact:...\"],\"receipt_ids\":[\"...\"]}]}）。尚未被真实证据证实的验收项不要编造关联，人工已锁定的项无需处理。"
-	_, err = multiagent.RunNativeControl(ctx, cfg, t.ID+"/autolink/"+uuid.NewString(), prompt, agentruntime.NativeWorkflow{Context: workingContext + "\n" + evidence, CompletionTool: toolName}, defs, execute, nil)
+	var result *agentruntime.Result
+	for idx, cand := range candidates {
+		submitted = false
+		candCtx, candCancel := context.WithCancel(ctx)
+		result, err = multiagent.RunNativeControl(candCtx, cand.cfg, t.ID+"/autolink/"+uuid.NewString(), prompt, agentruntime.NativeWorkflow{Context: workingContext + "\n" + evidence, CompletionTool: toolName}, defs, execute, nil)
+		candCancel()
+		resErr, resResp := "", ""
+		if result != nil {
+			resErr, resResp = result.Error, result.Response
+		}
+		cause := assessmentCandidateFailureCause(err, resErr, resResp, submitted)
+		if cause != nil && idx+1 < len(candidates) && shouldFailoverAssessmentCandidate(cause) && ctx.Err() == nil {
+			r.recordFailoverEvent(t.ID, "autolink", cand.channel, candidates[idx+1].channel, cause)
+			continue
+		}
+		break
+	}
 	if err != nil {
 		return err
 	}
@@ -628,7 +749,8 @@ func (r *deepAssessmentRuntime) Review(ctx context.Context, t *deepassessment.Ta
 		return v, err
 	}
 	if pending > 0 {
-		return deepassessment.Verdict{Complete: false, Summary: "漏洞独立复核尚未完成。", Missing: fmt.Sprintf("%d 条已登记漏洞需要另一条意图实际复现，提交 assessment_review_finding（confirmed/refuted）；仅阅读报告或状态完成不构成复核。", pending)}, nil
+		summary, missing := t.PendingReviewText(pending)
+		return deepassessment.Verdict{Complete: false, Summary: summary, Missing: missing}, nil
 	}
 	evidence, err := r.reviewEvidence(t)
 	if err != nil {
@@ -647,10 +769,11 @@ func (r *deepAssessmentRuntime) Run(ctx context.Context, t *deepassessment.Task,
 	if err != nil {
 		return out, err
 	}
-	cfg, err := r.configuration(t)
+	candidates, err := r.candidateConfigurations(t)
 	if err != nil {
 		return out, err
 	}
+	cfg := candidates[0].cfg
 	if err = ctx.Err(); err != nil {
 		return out, err
 	}
@@ -682,7 +805,7 @@ func (r *deepAssessmentRuntime) Run(ctx context.Context, t *deepassessment.Task,
 	}
 	initialSummary := ""
 	if step.ConversationID == "" {
-		initialSummary = "已创建执行会话，准备执行。"
+		initialSummary = t.SessionCreatedText()
 	}
 	if err = checkpoint(conv.ID, initialSummary); err != nil {
 		return out, err
@@ -707,7 +830,7 @@ func (r *deepAssessmentRuntime) Run(ctx context.Context, t *deepassessment.Task,
 	contract += snapshot
 	message := "继续当前测评步骤，先核对已有结果与未完成项。可用工具和权限允许时，验证出可复现漏洞后及时调用 record_vulnerability 登记完整复现步骤和证据；平台会按本次执行会话自动关联测评与步骤。检查点里的描述不等同于已登记漏洞。"
 	message += "\n\n用 assessment_memory 检索其他步骤的结果和执行过程，复用已有证据。重要进展调用 assessment_checkpoint。最终必须调用 assessment_result 提交 completed 或 blocked、事实结论、证据回执 IDs（工具结果底部 Execution receipt）和未完成项；需要跨段继续时提交 continue。不能把阶段回复当成整个目标完成。"
-	message += "\n用 assessment_fact 记录 observed 观察或 inferred 推断及来源回执（若该观察直接支撑预取 acceptance_items 中的某几条验收项，在 criteria 中传入对应序号如 [1] 即可自动完成验收证据关联；也可直接调用 assessment_acceptance 绑定 fact_ids 或 receipt_ids），不能把版本特征、报错或猜测登记为漏洞。测试完某个接口/功能面与风险类别（含阴性结果或排除结论）时，调用 record_coverage 记入覆盖账本（可先查 lookup_security_taxonomy 对齐 WSTG/CWE 编号；no_issue_found 须传本任务成功原始回执或 observed 事实 ID，ruled_out/not_applicable 须写明 reason）。record_vulnerability 必须传 evidence_receipt_ids，引用本意图实际触发的原始回执。验证其他意图的漏洞时先用 assessment_findings 读取证据，再实际复现并用 assessment_review_finding 保存独立结论。资产范围与资产库是同一批记录。create_asset 和 update_asset 写入当前项目后会自动进入本次攻击面图，不必再调用 assessment_anchor_assets。工具结果里属于项目资产、测评目标或项目授权范围的新服务和端点也会写回资产库。排除地址不会自动加入。需要补记路径时再用 assessment_endpoint。"
+	message += "\n用 assessment_fact 记录 observed 观察或 inferred 推断及来源回执（若该观察直接支撑预取 acceptance_items 中的某几条验收项，在 criteria 中传入对应序号如 [1] 即可自动完成验收证据关联；也可直接调用 assessment_acceptance 绑定 fact_ids 或 receipt_ids），不能把版本特征、报错或猜测登记为漏洞。测试完某个接口/功能面与风险类别（含阴性结果或排除结论）时，调用 record_coverage 记入覆盖账本（可先查 lookup_security_taxonomy 对齐 WSTG/CWE 编号；no_issue_found 须传本任务成功原始回执或 observed 事实 ID，ruled_out/not_applicable 须写明 reason）。record_vulnerability 必须传 evidence_receipt_ids，引用本意图实际触发的原始回执。验证其他意图的漏洞时先用 assessment_findings 读取证据，再实际复现并用 assessment_review_finding 保存独立结论。资产范围与资产库是同一批记录。create_asset 和 update_asset 写入当前项目后会自动进入本次攻击面图，不必再调用 assessment_anchor_assets。工具结果里属于项目资产、测评目标或项目授权范围的新服务和端点也会写回资产库。排除地址不会自动加入。需要补记路径时再用 assessment_endpoint。获取到新访问凭证/权限动作时调用 assessment_record_capability 记入利用能力账本；在宣称某目标路由/接口空间穷尽前，必须完成字典枚举(>=50条)、嵌套路径、参数探测、方法矩阵和静态JS/文档审查并调用 assessment_record_discovery 登记五维发现工件。"
 	var roleTools []string
 	if t.Role != "" {
 		role := cfg.Roles[t.Role]
@@ -750,6 +873,12 @@ func (r *deepAssessmentRuntime) Run(ctx context.Context, t *deepassessment.Task,
 	runCtx = mcp.WithMCPConversationID(runCtx, conv.ID)
 	runCtx = mcp.WithToolRunRegistry(runCtx, h.tasks)
 	runCtx = mcp.WithAgentExecuteRunRegistry(runCtx, h.tasks)
+	runCtx = security.WithDynamicProxyOverride(runCtx, func() (string, *config.ProxyConfig) {
+		if latest, getErr := h.deepAssessments.Store.Get(t.ID); getErr == nil && latest != nil {
+			return latest.ProxyMode, latest.ProxyPolicy
+		}
+		return t.ProxyMode, t.ProxyPolicy
+	})
 	hitlReq := (&AgentHandler{config: cfg}).batchHITLRequest(t.HITLPolicy)
 	if err = h.hitlManager.SaveConversationConfig(conv.ID, hitlReq); err != nil {
 		return out, err
@@ -776,6 +905,13 @@ func (r *deepAssessmentRuntime) Run(ctx context.Context, t *deepassessment.Task,
 		}
 		if assessmentInternalTool(name) {
 			return "", nil
+		}
+		if latest, getErr := h.deepAssessments.Store.Get(t.ID); getErr == nil && latest != nil {
+			if v := h.taskExclusionGuard(latest).CheckText(args); v != nil {
+				return "", v
+			}
+		} else if v := h.taskExclusionGuard(t).CheckText(args); v != nil {
+			return "", v
 		}
 		switch name {
 		case "execute", "ls", "read_file", "write_file", "edit_file", "glob", "grep":
@@ -857,6 +993,9 @@ func (r *deepAssessmentRuntime) Run(ctx context.Context, t *deepassessment.Task,
 			}
 			if assessmentInternalTool(call.Name) {
 				return nil
+			}
+			if v := h.taskExclusionGuard(current).CheckValue(call.Arguments); v != nil {
+				return v
 			}
 			return store.BeginCall(t.ID, step.ID, call)
 		}, AfterTool: func(c context.Context, call agentruntime.ToolCall, result agentruntime.ToolResult) error {
@@ -986,7 +1125,7 @@ func (r *deepAssessmentRuntime) Run(ctx context.Context, t *deepassessment.Task,
 				name, _ := d["toolName"].(string)
 				success, _ := d["success"].(bool)
 				switch name {
-				case "assessment_checkpoint", "assessment_result", "assessment_memory", "assessment_trace", "TaskCreate", "TaskUpdate", "TaskGet", "TaskList", "skill":
+				case "assessment_checkpoint", "assessment_result", "assessment_memory", "assessment_trace", "get_project_scope", "TaskCreate", "TaskUpdate", "TaskGet", "TaskList", "skill":
 				default:
 					if success {
 						observed.Store(true)
@@ -996,7 +1135,36 @@ func (r *deepAssessmentRuntime) Run(ctx context.Context, t *deepassessment.Task,
 		}
 		persistProgress(kind, message, data)
 	}
-	res, runErr := multiagent.RunSingleAgent(runCtx, cfg, &cfg.MultiAgent, h.agent, h.db, h.logger, conv.ID, t.ProjectID, message, nil, roleTools, progress, nil, h.agentSessionContextBlock(conv.ID)+"\n"+contract)
+	var res *multiagent.RunResult
+	var runErr error
+	for idx, cand := range candidates {
+		candMessage := message
+		if idx > 0 && (resumeRequired || observed.Load()) {
+			candMessage = "Continue executing this bounded assessment step from the latest recorded state and tool observations. Do not repeat already completed probes; persist verified findings and call assessment_result when done."
+		}
+		res, runErr = multiagent.RunSingleAgent(runCtx, cand.cfg, &cand.cfg.MultiAgent, h.agent, h.db, h.logger, conv.ID, t.ProjectID, candMessage, nil, roleTools, progress, nil, h.agentSessionContextBlock(conv.ID)+"\n"+contract)
+		resultMu.Lock()
+		hasSubmitted := submitted != nil
+		resultMu.Unlock()
+		resResp := ""
+		if res != nil {
+			resResp = res.Response
+			if res.Status == "yielded" {
+				hasSubmitted = true
+			}
+		}
+		cause := assessmentCandidateFailureCause(runErr, "", resResp, hasSubmitted)
+		if cause != nil && idx+1 < len(candidates) && shouldFailoverAssessmentCandidate(cause) && runCtx.Err() == nil {
+			r.recordFailoverEvent(t.ID, step.ID, cand.channel, candidates[idx+1].channel, cause)
+			// Isolate clean Pi session if no prior segment or tool observations exist,
+			// preventing primary refusal turns or duplicate user prompts from polluting backup.
+			if !resumeRequired && !observed.Load() && h.db != nil {
+				_, _ = h.db.Exec(`UPDATE conversations SET pi_session_revision = COALESCE(pi_session_revision, 0) + 1 WHERE id = ?`, conv.ID)
+			}
+			continue
+		}
+		break
+	}
 	if res != nil {
 		h.persistAgentAgentTraceForResume(conv.ID, res)
 	}
@@ -1015,7 +1183,7 @@ func (r *deepAssessmentRuntime) Run(ctx context.Context, t *deepassessment.Task,
 			out.Summary = current.Step(step.ID).Summary
 		}
 		if out.Summary == "" {
-			out.Summary = "Pi 已保存本段工具交互，将从原会话继续。"
+			out.Summary = t.SegmentSavedText()
 		}
 		finishStatus = "completed"
 		if err = h.db.UpdateAssistantMessageFinalize(assistant.ID, out.Summary, res.MCPExecutionIDs, ""); err != nil {
@@ -1228,6 +1396,9 @@ func (r *deepAssessmentRuntime) reviewEvidence(t *deepassessment.Task) (string, 
 }
 
 func (r *deepAssessmentRuntime) ingestToolSurface(t *deepassessment.Task, tool string, result agentruntime.ToolResult) error {
+	if tool == "web_search" || tool == "web_fetch" {
+		return nil
+	}
 	if t == nil || result.IsError || strings.TrimSpace(result.Content) == "" || assessmentInternalTool(tool) {
 		return nil
 	}
@@ -1255,7 +1426,7 @@ func assessmentAllowedDuringWrapup(name string) bool {
 	}
 	switch name {
 	case "record_vulnerability", "list_vulnerabilities", "get_vulnerability", "update_vulnerability_status",
-		"create_asset", "update_asset", "lookup_security_taxonomy", "upsert_project_fact", "get_project_fact", "list_project_facts":
+		"create_asset", "update_asset", "lookup_security_taxonomy", "get_project_scope", "upsert_project_fact", "get_project_fact", "list_project_facts":
 		return true
 	}
 	return false

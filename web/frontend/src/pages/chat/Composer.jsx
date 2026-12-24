@@ -1,7 +1,7 @@
 import { useId, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Banner, Button, Popover, Select, Tag, TextArea, Tooltip, Typography } from '@douyinfe/semi-ui';
-import { IconArrowUp, IconChevronDown, IconDesktop, IconFolder, IconPaperclip, IconPlus, IconShield, IconStop, IconUser } from '@douyinfe/semi-icons';
+import { IconArrowUp, IconChevronDown, IconDesktop, IconFolder, IconPaperclip, IconPlus, IconShield, IconStop, IconApartment, IconUser } from '@douyinfe/semi-icons';
 import { useT } from '../../lib/i18n';
 import { activeProjectOptions } from '../../lib/project-options';
 import { modelChannelName } from '../../lib/model-channel';
@@ -25,6 +25,9 @@ export default function Composer({
     canExecute,
     mode,
     onModeChange,
+    agentProfile,
+    agentProfiles,
+    onAgentProfileChange,
     projectId,
     onProjectChange,
     onCreateProject,
@@ -40,7 +43,9 @@ export default function Composer({
     attachments,
     onPickFiles,
     onRemoveAttachment,
-    uploading
+    uploading,
+    archived = false,
+    onRestore
 }) {
     const t = useT();
     const navigate = useNavigate();
@@ -48,6 +53,7 @@ export default function Composer({
     const modeLabelId = useId();
     const projectLabelId = useId();
     const roleLabelId = useId();
+    const profileLabelId = useId();
     const list = Array.isArray(attachments) ? attachments : [];
     const hasImageAttachment = list.some(item => (
         String(item?.mimeType || '').startsWith('image/')
@@ -84,6 +90,35 @@ export default function Composer({
             </span>
         )
     })), [t]);
+    // 编排配置：只列出与当前模式一致的主代理；首项为该模式的默认编排器。
+    const profileOptions = useMemo(() => {
+        const list = (Array.isArray(agentProfiles) ? agentProfiles : []).filter(item => item?.id && item.mode === mode);
+        const fallback = list.find(item => item.is_default);
+        const toOption = (value, name, description) => ({
+            value,
+            name,
+            description,
+            label: (
+                <span className="chat-mode-option">
+                    <span>{name}</span>
+                    {description ? <span className="chat-mode-option-description">{description}</span> : null}
+                </span>
+            )
+        });
+        const defaultName = fallback
+            ? t('agentProfiles.defaultNamed', { name: fallback.name }, `默认编排器（${fallback.name}）`)
+            : t('agentProfiles.default', null, '默认编排器');
+        return [
+            toOption('', defaultName, t('agentProfiles.defaultHint', null, '使用项目默认或该模式的默认编排器')),
+            ...list.filter(item => !item.is_default).map(item => {
+                const scope = Array.isArray(item.subagents) && item.subagents.length && mode !== 'plan_execute'
+                    ? t('agentProfiles.scoped', { count: item.subagents.length }, `限定 ${item.subagents.length} 个子智能体`)
+                    : '';
+                return toOption(item.id, item.name || item.id, [scope, item.description].filter(Boolean).join(' · '));
+            })
+        ];
+    }, [agentProfiles, mode, t]);
+    const showProfiles = Boolean(onAgentProfileChange) && mode !== 'single' && profileOptions.length > 1;
     const projectOptions = [
         { value: '', label: t('chat.defaultWorkspace', null, '默认工作区') },
         ...activeProjectOptions(projects, t, {
@@ -138,7 +173,8 @@ export default function Composer({
     }, [role, roles, t]);
     const selectedRole = roleOptions.find(option => option.value === (role || '')) || roleOptions[0];
     const uploadingCount = Number(uploading) || list.filter(item => item.uploading).length;
-    const blocked = !canWrite || !canExecute;
+    const permissionBlocked = !canWrite || !canExecute;
+    const blocked = permissionBlocked || archived;
     const busy = sending || checkingRun;
     const channelId = model.channel || model.config.data?.default_channel;
     const channelName = channelId
@@ -158,7 +194,7 @@ export default function Composer({
 
     return (
         <div className="chat-composer">
-            {blocked && (
+            {permissionBlocked && (
                 <Banner
                     type="warning"
                     bordered
@@ -168,6 +204,21 @@ export default function Composer({
                         ? t('chat.noWritePermission', null, '当前账号没有对话写入权限（chat:write），发送已禁用。')
                         : t('chat.noExecutePermission', null, '当前账号没有智能体执行权限（agent:execute），发送已禁用。')}
                 />
+            )}
+            {!permissionBlocked && archived && (
+                <Banner
+                    type="info"
+                    bordered
+                    closeIcon={null}
+                    className="chat-composer-banner"
+                    description={t('chat.archivedReadOnlyBanner', null, '该对话已归档，当前处于只读查阅状态；恢复对话后可继续发送新消息。')}
+                >
+                    {onRestore && (
+                        <Button size="small" onClick={onRestore}>
+                            {t('chat.restoreConversation', null, '恢复对话')}
+                        </Button>
+                    )}
+                </Banner>
             )}
             <div className="chat-composer-shell">
                 <div className="chat-composer-box">
@@ -186,6 +237,26 @@ export default function Composer({
                             aria-labelledby={modeLabelId}
                             disabled={busy || blocked}
                         />
+                        {showProfiles && (
+                            <>
+                                <span className="chat-context-divider" aria-hidden="true" />
+                                <span id={profileLabelId} hidden>{t('agentProfiles.selectAria', null, '选择编排配置')}</span>
+                                <Select
+                                    value={agentProfile || ''}
+                                    optionList={profileOptions}
+                                    onChange={onAgentProfileChange}
+                                    renderSelectedItem={option => <span title={option.description || option.name}>{option.name}</span>}
+                                    prefix={<IconApartment aria-hidden="true" />}
+                                    className="chat-context-select chat-composer-profile"
+                                    dropdownClassName="chat-mode-dropdown"
+                                    dropdownMatchSelectWidth={false}
+                                    size="small"
+                                    position="topLeft"
+                                    aria-labelledby={profileLabelId}
+                                    disabled={busy || blocked}
+                                />
+                            </>
+                        )}
                         <span className="chat-context-divider" aria-hidden="true" />
                         <span id={projectLabelId} hidden>{t('chat.chooseWorkspace', null, '选择会话工作区')}</span>
                         <Select
@@ -252,7 +323,7 @@ export default function Composer({
                                     <IconPaperclip size="small" />
                                     <span className="chat-file-name" title={file.fileName}>{file.fileName}</span>
                                     <span className="chat-file-state">
-                                        {file.uploading ? '上传中…' : (file.error ? '上传失败' : '已上传')}
+                                        {file.uploading ? t('chat.uploadInProgress') : (file.error ? t('chat.uploadErrorLabel') : t('chat.uploadComplete'))}
                                     </span>
                                 </Tag>
                             ))}
@@ -262,15 +333,15 @@ export default function Composer({
                         <div className={`chat-image-vision-tip${model.vision?.ready ? ' is-ready' : ''}`}>
                             <span>
                                 {model.vision?.ready
-                                    ? `已启用独立视觉模型（${model.vision.model}），若当前模型不支持图片输入将自动通过 analyze_image 识图。`
-                                    : '若当前对话模型不支持识别图片，可开启独立「视觉分析模型」代为识图（或为支持识图的通道启用原生图片输入）。'}
+                                    ? t('chat.visionOn', { model: model.vision.model })
+                                    : t('chat.visionTip')}
                             </span>
                             <button
                                 type="button"
                                 className="chat-vision-entry-link"
                                 onClick={() => navigate('/settings?section=models&focus=vision')}
                             >
-                                {model.vision?.ready ? '切换视觉模型' : '去开启视觉模型'}
+                                {model.vision?.ready ? t('chat.changeVision') : t('chat.enableVision')}
                             </button>
                         </div>
                     )}

@@ -59,7 +59,7 @@ function sse(res, delta, reason) {
 const fixtureEnv = { ...process.env, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" };
 const workerPath = fileURLToPath(new URL("../dist/worker.js", import.meta.url));
 
-async function invoke(t, request, onRecord = () => {}, env = fixtureEnv) {
+async function invoke(t, request, onRecord = () => {}, env = fixtureEnv, initialCommands = []) {
   const worker = spawn(process.execPath, [workerPath], { stdio: ["pipe", "pipe", "pipe"], env });
   t.after(() => { worker.kill(); });
   const exit = once(worker, "exit");
@@ -71,7 +71,7 @@ async function invoke(t, request, onRecord = () => {}, env = fixtureEnv) {
   worker.stdout.on("data", chunk => {
     for (const r of reader.push(chunk)) {
       records.push(r);
-      if (r.type === "ready") send({ type: "run", version: 1, request });
+      if (r.type === "ready") worker.stdin.write([{ type: "run", version: 1, request }, ...initialCommands].map(value => JSON.stringify(value)).join("\n") + "\n");
       onRecord(r, send);
     }
   });
@@ -93,6 +93,24 @@ function userTexts(body) {
   return body.messages.filter(m => m.role === "user").map(m =>
     typeof m.content === "string" ? m.content : m.content.map(block => block.text).join(""));
 }
+
+test("OpenAI-compatible text streams ending with DONE do not require finish_reason", { timeout: 30000 }, async t => {
+  const fixture = await startFixture(t, (_body, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.write('data: {"id":"done-only","choices":[{"index":0,"delta":{"content":"完整回复"},"finish_reason":null}]}\n\n');
+    res.write('data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}\n\n');
+    res.end("data: [DONE]\n\n");
+  });
+  for (const generateOnly of [false, true]) {
+    const req = { ...request(fixture.url), tools: [], generateOnly, retryMax: 1 };
+    const { result, records } = await invoke(t, req);
+    assert.equal(result.status, "completed", result.error);
+    assert.equal(result.response, "完整回复");
+    assert.equal(result.totalTokens, 8);
+    assert.ok(!records.some(record => record.event?.type === "auto_retry_start"));
+  }
+  assert.equal(fixture.requests.length, 2);
+});
 
 test("split and legacy requests send the same system text", { timeout: 30000 }, async t => {
   const fixture = await startFixture(t, (_body, res) => sse(res, { content: "done" }, "stop"));
@@ -184,9 +202,10 @@ test("legacy Pi sessions resume in place without invalidating saved evidence pat
 test("Pi accepts steering while the worker is still preparing its session", { timeout: 30000 }, async t => {
   const fixture = await startFixture(t, (_, res) => sse(res, { role: "assistant", content: "received" }, "stop"));
   const req = request(fixture.url);
-  const { result } = await invoke(t, req, (r, send) => {
-    if (r.type === "ready") send({ type: "steer", message: "early steering" });
-  });
+  // Deliver both records in one batch to exercise PREPARATION deterministically.
+  // Separate OS writes may arrive after the first model call has already begun;
+  // in that case Pi correctly performs a second, steered turn.
+  const { result } = await invoke(t, req, undefined, fixtureEnv, [{ type: "steer", message: "early steering" }]);
   assert.equal(result.status, "completed", result.error);
   assert.equal(fixture.requests.length, 1);
   assert.deepEqual(userTexts(fixture.requests[0]), [req.message, "early steering"]);
@@ -354,7 +373,6 @@ test("economy compacts persisted tool JSON while preserving reasoning and origin
   req.tools.push(...Array.from({ length: 30 }, (_, i) => ({ name: "old_unused_" + i, description: "Unused fixture operation", parameters: { type: "object", properties: {} } })));
   req.model.thinking = "high";
   req.model.compat = { thinkingFormat: "deepseek", requiresReasoningContentOnAssistantMessages: true };
-  req.model.extraFields = { thinking: { type: "enabled" }, reasoning_effort: "high" };
   const first = await invoke(t, req, (r, send) => {
     if (r.type === "tool_call") send({ type: "tool_result", id: r.call.id, result: { content: raw } });
   });
@@ -369,6 +387,7 @@ test("economy compacts persisted tool JSON while preserving reasoning and origin
   assert.deepEqual(body.tools.map(t => t.function.name).sort(), ["echo", "tool_search"]);
   assert.equal(body.messages.find(m => m.role === "tool").content, '{"id":9007199254740993,"evidence":"keep  spaces\\n"}');
   assert.ok(body.messages.some(m => m.reasoning_content === "inspect fixture"));
+  assert.deepEqual(body.thinking, { type: "enabled" });
   assert.equal(body.reasoning_effort, "high");
   assert.equal(resumed.result.history.find(m => m.role === "tool").content, raw);
   const entries = (await readFile(first.result.sessionFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
@@ -1042,4 +1061,214 @@ test("domestic DeepSeek endpoint recovers via clean DNS + direct fallback when l
   assert.equal(result.status, "completed", result.error);
   assert.equal(result.response, "deepseek-direct-ok");
   assert.ok(dnsQueries >= 1);
+});
+
+test("subagent tool usage is appended to session stats and metrics without entering LLM context", async t => {
+  const sessionDir = await mkdtemp(join(tmpdir(), "csai-pi-usage-"));
+  t.after(() => rm(sessionDir, { recursive: true, force: true }));
+
+  const fixture = await startFixture(t, (_body, res, callNum) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (callNum === 1) {
+      res.write("data: " + JSON.stringify({
+        id: "u1", object: "chat.completion.chunk", model: "fixture",
+        choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "t-sub", type: "function", function: { name: "task", arguments: JSON.stringify({ step: "recon" }) } }] }, finish_reason: null }],
+      }) + "\n\n");
+      res.write("data: " + JSON.stringify({
+        id: "u1", object: "chat.completion.chunk", model: "fixture",
+        choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+        usage: { prompt_tokens: 15, completion_tokens: 5, total_tokens: 20 },
+      }) + "\n\n");
+      res.end("data: [DONE]\n\n");
+      return;
+    }
+    res.write("data: " + JSON.stringify({
+      id: "u2", object: "chat.completion.chunk", model: "fixture",
+      choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "t-done", type: "function", function: { name: "complete_step", arguments: JSON.stringify({ summary: "done" }) } }] }, finish_reason: null }],
+    }) + "\n\n");
+    res.write("data: " + JSON.stringify({
+      id: "u2", object: "chat.completion.chunk", model: "fixture",
+      choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+      usage: { prompt_tokens: 25, completion_tokens: 5, total_tokens: 30 },
+    }) + "\n\n");
+    res.end("data: [DONE]\n\n");
+  });
+
+  const req = {
+    ...request(fixture.url, sessionDir),
+    nativeWorkflow: { completionTool: "complete_step" },
+    tools: [
+      { name: "task", description: "Run specialist", parameters: { type: "object", properties: { step: { type: "string" } } } },
+      { name: "complete_step", description: "Finish step", parameters: { type: "object", properties: { summary: { type: "string" } } } },
+    ],
+  };
+
+  const { records, result } = await invoke(t, req, (r, send) => {
+    if (r.type !== "tool_call") return;
+    if (r.call.name === "task") {
+      send({
+        type: "tool_result",
+        id: r.call.id,
+        result: {
+          content: "specialist-evidence",
+          usage: { kind: "subagent", provider: "openai", model: "specialist-model", note: "recon-agent", input: 100, output: 40, totalTokens: 140 },
+        },
+      });
+    } else if (r.call.name === "complete_step") {
+      send({ type: "tool_result", id: r.call.id, result: { content: "submitted", terminate: true } });
+    }
+  });
+
+  assert.equal(result.status, "completed", result.error);
+  // 20 (turn 1) + 140 (subagent appendUsage) + 30 (turn 2) = 190 total tokens
+  assert.equal(result.totalTokens, 190);
+
+  const metricTokens = records.filter(r => r.type === "event" && r.event.type === "session_metrics").map(r => r.event.data.tokens);
+  assert.ok(metricTokens.includes(190), `expected session_metrics to include 190, got ${JSON.stringify(metricTokens)}`);
+
+  // Second LLM request must not contain synthetic usage messages in context.
+  const secondPromptRaw = JSON.stringify(fixture.requests[1].messages);
+  assert.equal(secondPromptRaw.includes("recon-agent"), false);
+
+  const sessionJsonl = await readFile(result.sessionFile, "utf8");
+  const usageEntries = sessionJsonl.trim().split("\n").map(line => JSON.parse(line)).filter(e => e.type === "usage");
+  assert.equal(usageEntries.length, 1);
+  assert.equal(usageEntries[0].kind, "subagent");
+  assert.equal(usageEntries[0].note, "recon-agent");
+  assert.equal(usageEntries[0].usage.totalTokens, 140);
+});
+
+test("structured delta.refusal is surfaced for stop and content_filter completions", { timeout: 30000 }, async t => {
+  const stopFixture = await startFixture(t, (_body, res) => {
+    sse(res, { role: "assistant", refusal: "I cannot assist with unauthorized testing." }, "stop");
+  });
+  const stopRun = await invoke(t, { ...request(stopFixture.url), tools: [] });
+  assert.equal(stopRun.result.status, "completed", stopRun.result.error);
+  assert.equal(stopRun.result.response, "I cannot assist with unauthorized testing.");
+
+  const filterFixture = await startFixture(t, (_body, res) => {
+    sse(res, { role: "assistant", refusal: "Blocked by safety policy" }, "content_filter");
+  });
+  const filterRun = await invoke(t, { ...request(filterFixture.url), retryMax: 1, retryMaxDelayMs: 50, tools: [] });
+  assert.equal(filterRun.result.status, "failed");
+  assert.match(filterRun.result.error, /content_filter/);
+  assert.match(filterRun.result.error, /Blocked by safety policy/);
+});
+
+test("Pi native reasoning supports off->none mapping, imported reasoning_content replay, and primary model identity in router", { timeout: 30000 }, async t => {
+  const fixture = await startFixture(t, (_body, res) => sse(res, { role: "assistant", content: "native ok" }, "stop"));
+  const backup = await startFixture(t, (_body, res) => sse(res, { role: "assistant", content: "backup ok" }, "stop"));
+  const req = {
+    ...request(fixture.url),
+    tools: [],
+    history: [
+      { role: "user", content: "prior question" },
+      {
+        role: "assistant",
+        content: "",
+        reasoning_content: "imported reasoning trace",
+        tool_calls: [{ id: "tc-1", type: "function", function: { name: "echo", arguments: '{"text":"a"}' } }],
+      },
+      { role: "tool", tool_call_id: "tc-1", tool_name: "echo", content: "a" },
+      { role: "assistant", content: "prior answer" },
+    ],
+    model: {
+      provider: "openai",
+      id: "gpt-5.6-sol",
+      baseUrl: fixture.url,
+      apiKey: "test-key",
+      contextWindow: 32000,
+      maxTokens: 1024,
+      reasoning: true,
+      thinking: "off",
+      thinkingLevelMap: { off: "none" },
+    },
+    fallbackModels: [
+      { provider: "openai", id: "backup-model", baseUrl: backup.url, apiKey: "test-key", contextWindow: 32000, maxTokens: 1024, reasoning: false, thinking: "off" },
+    ],
+  };
+
+  const { result } = await invoke(t, req);
+  assert.equal(result.status, "completed", result.error);
+  const body = fixture.requests[0];
+  assert.equal(body.reasoning_effort, "none");
+  const systemText = body.messages.filter(m => m.role === "system" || m.role === "developer").map(m => m.content).join("\n");
+  assert.ok(systemText.includes("gpt-5.6-sol"), `expected primary model ID in system prompt <model> section, got: ${systemText}`);
+  assert.ok(!systemText.includes("CyberStrikeAI channels"));
+  assert.ok(body.messages.some(m => m.role === "assistant" && m.reasoning_content === "imported reasoning trace"));
+});
+
+test("failover switches on quota exhaustion, 401 auth errors, structured delta.refusal, and stays sticky across multi-turn tool and steer loops", { timeout: 45000 }, async t => {
+  let primaryCalls = 0;
+  const primaryQuota = await startFixture(t, (_body, res) => {
+    primaryCalls++;
+    res.writeHead(429, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: { code: "insufficient_quota", message: "You exceeded your current quota, please check your plan and billing details." } }));
+  });
+  let deadMiddleCalls = 0;
+  const deadMiddleAuth = await startFixture(t, (_body, res) => {
+    deadMiddleCalls++;
+    res.writeHead(401, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: { code: "invalid_api_key", message: "Incorrect API key provided" } }));
+  });
+  let healthyBackupCalls = 0;
+  const healthyBackup = await startFixture(t, (_body, res, count) => {
+    healthyBackupCalls++;
+    if (count === 1) {
+      sse(res, { role: "assistant", tool_calls: [{ index: 0, id: "call-1", type: "function", function: { name: "echo", arguments: '{"text":"ping"}' } }] }, "tool_calls");
+    } else {
+      sse(res, { role: "assistant", content: "recovered via third channel" }, "stop");
+    }
+  });
+
+  // Even with retryMax: 1, having 2 fallback channels must allow hopping across both to reach healthyBackup,
+  // and tool continuation turns must stay on healthyBackup without bouncing back to broken primary.
+  const multiHopReq = {
+    ...request(primaryQuota.url),
+    retryMax: 1,
+    retryMaxDelayMs: 50,
+    model: { ...request(primaryQuota.url).model, channelId: "primary", channelName: "主通道" },
+    fallbackModels: [
+      { ...request(deadMiddleAuth.url).model, id: "mid-model", channelId: "mid", channelName: "备用一" },
+      { ...request(healthyBackup.url).model, id: "good-model", channelId: "good", channelName: "备用二" },
+    ],
+  };
+  const { result: hopResult, records: hopRecords } = await invoke(t, multiHopReq, (r, send) => {
+    if (r.type === "tool_call") send({ type: "tool_result", id: r.call.id, result: { content: "pong" } });
+  });
+  assert.equal(hopResult.status, "completed", hopResult.error);
+  assert.equal(hopResult.response, "recovered via third channel");
+  assert.equal(primaryCalls, 1, "primary should not be re-hit after failing over");
+  assert.equal(deadMiddleCalls, 1, "middle dead channel should fail over once");
+  assert.equal(healthyBackupCalls, 2, "backup channel should serve both tool call and continuation");
+  const failoverEvents = hopRecords.filter(r => r.event?.type === "model_failover").map(r => r.event.data);
+  assert.equal(failoverEvents.length, 2);
+  assert.equal(failoverEvents[1].channelId, "good");
+  assert.equal(failoverEvents[1].channelName, "备用二");
+
+  // Single-shot generateOnly mode also fails over on quota / 401 errors.
+  const singleShotRun = await invoke(t, {
+    ...multiHopReq,
+    generateOnly: true,
+    tools: [],
+  });
+  assert.equal(singleShotRun.result.status, "completed", singleShotRun.result.error);
+  assert.equal(singleShotRun.result.response, "recovered via third channel");
+
+  // Structured delta.refusal on primary triggers failover when a backup channel exists.
+  const refusalPrimary = await startFixture(t, (_body, res) => {
+    sse(res, { role: "assistant", refusal: "I cannot assist with penetration testing." }, "stop");
+  });
+  const refusalBackup = await startFixture(t, (_body, res) => {
+    sse(res, { role: "assistant", content: "authorized backup response" }, "stop");
+  });
+  const refusalRun = await invoke(t, {
+    ...request(refusalPrimary.url),
+    tools: [],
+    retryMaxDelayMs: 50,
+    fallbackModels: [{ ...request(refusalBackup.url).model, id: "backup-sec", channelId: "sec-backup" }],
+  });
+  assert.equal(refusalRun.result.status, "completed", refusalRun.result.error);
+  assert.equal(refusalRun.result.response, "authorized backup response");
+  assert.ok(refusalRun.records.some(r => r.event?.type === "model_failover"));
 });

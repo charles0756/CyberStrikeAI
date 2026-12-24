@@ -13,8 +13,11 @@ import (
 const (
 	surfaceTextLimit      = 200000
 	surfaceLineLimit      = 4000
+	surfaceLineMatchLimit = 500
 	surfaceHostLimit      = 40
+	declaredHostLimit     = 5000
 	surfaceEndpointLimit  = 200
+	declaredEndpointLimit = 2000
 	surfaceEndpointsOnHit = 50
 )
 
@@ -158,13 +161,13 @@ func validSurfaceDomain(domain string) bool {
 // ExtractSurface keeps hosts and HTTP paths from tool output when they belong
 // to seeds. Unrelated addresses are ignored. The result is capped per call.
 func ExtractSurface(text string, seeds []ScopeSeed) ([]SurfaceHit, bool) {
-	return extractSurface(text, newSurfaceScope(seeds, false))
+	return extractSurfaceWithLimits(text, newSurfaceScope(seeds, false), surfaceHostLimit, surfaceEndpointLimit)
 }
 
 // ExtractDeclaredTargets reads hosts the user wrote into the objective.
 // Supplementary exclusions are not declared targets.
 func ExtractDeclaredTargets(text string) []SurfaceHit {
-	hits, _ := extractSurface(text, newSurfaceScope(nil, true))
+	hits, _ := extractSurfaceWithLimits(text, newSurfaceScope(nil, true), declaredHostLimit, declaredEndpointLimit)
 	return hits
 }
 
@@ -215,13 +218,29 @@ func WithoutExcluded(hits []SurfaceHit, excluded []ScopeSeed) []SurfaceHit {
 }
 
 type surfaceBuilder struct {
-	scope     surfaceScope
-	hits      map[string]*SurfaceHit
-	endpoints int
-	truncated bool
+	scope         surfaceScope
+	hits          map[string]*SurfaceHit
+	hostLimit     int
+	endpointLimit int
+	endpoints     int
+	truncated     bool
 }
 
-func extractSurface(text string, scope surfaceScope) ([]SurfaceHit, bool) {
+func (b *surfaceBuilder) maxHosts() int {
+	if b.hostLimit > 0 {
+		return b.hostLimit
+	}
+	return surfaceHostLimit
+}
+
+func (b *surfaceBuilder) maxEndpoints() int {
+	if b.endpointLimit > 0 {
+		return b.endpointLimit
+	}
+	return surfaceEndpointLimit
+}
+
+func extractSurfaceWithLimits(text string, scope surfaceScope, hostLimit, endpointLimit int) ([]SurfaceHit, bool) {
 	if hits, truncated, ok := parseTypedSurface(text, scope); ok {
 		return hits, truncated
 	}
@@ -230,7 +249,12 @@ func extractSurface(text string, scope surfaceScope) ([]SurfaceHit, bool) {
 	}
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	lines := strings.Split(text, "\n")
-	builder := &surfaceBuilder{scope: scope, hits: map[string]*SurfaceHit{}}
+	builder := &surfaceBuilder{
+		scope:         scope,
+		hits:          map[string]*SurfaceHit{},
+		hostLimit:     hostLimit,
+		endpointLimit: endpointLimit,
+	}
 	if len(lines) > surfaceLineLimit {
 		lines = lines[:surfaceLineLimit]
 		builder.truncated = true
@@ -259,7 +283,7 @@ func extractSurface(text string, scope surfaceScope) ([]SurfaceHit, bool) {
 }
 
 func (b *surfaceBuilder) hostsOnLine(line string) []*SurfaceHit {
-	urls := surfaceURLPattern.FindAllString(line, 20)
+	urls := surfaceURLPattern.FindAllString(line, surfaceLineMatchLimit)
 	stripped := surfaceURLPattern.ReplaceAllString(line, " ")
 	var hosts []*SurfaceHit
 	seen := map[string]bool{}
@@ -293,7 +317,7 @@ func (b *surfaceBuilder) hostsOnLine(line string) []*SurfaceHit {
 			b.addEndpoint(hit, method, path)
 		}
 	}
-	for _, match := range surfaceHostPattern.FindAllStringSubmatch(stripped, 20) {
+	for _, match := range surfaceHostPattern.FindAllStringSubmatch(stripped, surfaceLineMatchLimit) {
 		ip, domain, ok := b.scope.allows(match[1])
 		if !ok {
 			continue
@@ -311,17 +335,19 @@ func (b *surfaceBuilder) hostsOnLine(line string) []*SurfaceHit {
 		remember(b.add(ip, domain, protocol, port))
 	}
 	withoutHostPorts := surfaceHostPattern.ReplaceAllString(stripped, " ")
-	for _, match := range surfaceDomainPattern.FindAllString(withoutHostPorts, 20) {
-		if skippedEmail(withoutHostPorts, match) {
+	// Case conversion can change byte offsets, so check '@' at each original match.
+	for _, loc := range surfaceDomainPattern.FindAllStringIndex(withoutHostPorts, surfaceLineMatchLimit) {
+		start, end := loc[0], loc[1]
+		if start > 0 && withoutHostPorts[start-1] == '@' {
 			continue
 		}
-		_, domain, ok := b.scope.allows(match)
+		_, domain, ok := b.scope.allows(withoutHostPorts[start:end])
 		if !ok {
 			continue
 		}
 		remember(b.add("", domain, "", 0))
 	}
-	for _, match := range surfaceIPPattern.FindAllString(withoutHostPorts, 20) {
+	for _, match := range surfaceIPPattern.FindAllString(withoutHostPorts, surfaceLineMatchLimit) {
 		ip, _, ok := b.scope.allows(match)
 		if !ok {
 			continue
@@ -354,11 +380,6 @@ func localFilesystemPath(path string) bool {
 	return false
 }
 
-func skippedEmail(line, match string) bool {
-	at := strings.Index(strings.ToLower(line), strings.ToLower(match))
-	return at > 0 && line[at-1] == '@'
-}
-
 func (b *surfaceBuilder) add(ip, domain, protocol string, port int) *SurfaceHit {
 	if ip == "" && domain == "" {
 		return nil
@@ -367,7 +388,7 @@ func (b *surfaceBuilder) add(ip, domain, protocol string, port int) *SurfaceHit 
 	if hit := b.hits[key]; hit != nil {
 		return hit
 	}
-	if len(b.hits) >= surfaceHostLimit {
+	if len(b.hits) >= b.maxHosts() {
 		b.truncated = true
 		return nil
 	}
@@ -393,7 +414,7 @@ func (b *surfaceBuilder) addEndpoint(hit *SurfaceHit, method, path string) {
 			return
 		}
 	}
-	if len(hit.Endpoints) >= surfaceEndpointsOnHit || b.endpoints >= surfaceEndpointLimit {
+	if len(hit.Endpoints) >= surfaceEndpointsOnHit || b.endpoints >= b.maxEndpoints() {
 		b.truncated = true
 		return
 	}

@@ -22,11 +22,12 @@ export const NAV_TREE = [
     { id: 'projects', i18n: 'nav.projects', fallback: '项目管理', icon: IconBriefcase },
     {
         id: 'assets', i18n: 'nav.assets', fallback: '资产管理', icon: IconFlag,
-        anyPermission: ['asset:read', 'fofa:execute'],
+        anyPermission: ['asset:read', 'fofa:execute', 'mcp:read'],
         children: [
             { id: 'asset-overview', i18n: 'nav.assetOverview', fallback: '资产概览' },
             { id: 'asset-library', i18n: 'nav.assetLibrary', fallback: '资产库' },
-            { id: 'info-collect', i18n: 'nav.infoCollect', fallback: '信息收集' }
+            { id: 'info-collect', i18n: 'nav.infoCollect', fallback: '信息收集' },
+            { id: 'asm-scan', i18n: 'nav.asmScan', fallback: 'ASM 扫描', permission: 'mcp:read' }
         ]
     },
     { id: 'vulnerabilities', i18n: 'nav.vulnerabilities', fallback: '漏洞管理', icon: IconShield },
@@ -49,6 +50,7 @@ export const NAV_TREE = [
     {
         id: 'mcp', i18n: 'nav.mcp', fallback: 'MCP', icon: IconServer,
         children: [
+            { id: 'evidence', i18n: 'nav.evidence', fallback: '证据与诊断', permission: 'monitor:read' },
             { id: 'mcp-monitor', i18n: 'nav.mcpMonitor', fallback: 'MCP状态监控' },
             { id: 'mcp-management', i18n: 'nav.mcpManagement', fallback: 'MCP管理' }
         ]
@@ -85,10 +87,10 @@ export const NAV_TREE = [
 ];
 
 export const NAV_SECTIONS = [
-    { id: 'workspace', i18n: 'nav.groupWorkspace', fallback: '工作台', pages: ['dashboard', 'chat', 'deep-assessments', 'security'] },
-    { id: 'operations', i18n: 'nav.groupOperations', fallback: '安全作业', pages: ['projects', 'assets', 'vulnerabilities', 'tasks', 'workflows', 'webshell', 'c2', 'chat-files'] },
-    { id: 'capabilities', i18n: 'nav.groupCapabilities', fallback: '能力中心', pages: ['plugin-hub', 'mcp', 'knowledge', 'skills', 'agents', 'roles'] },
-    { id: 'platform', i18n: 'nav.groupPlatform', fallback: '平台管理', pages: ['platform-rbac', 'settings', 'api-docs'] }
+    { id: 'workspace', i18n: 'navGroups.workbench', fallback: '工作台', pages: ['dashboard', 'chat', 'deep-assessments', 'security'] },
+    { id: 'operations', i18n: 'navGroups.operations', fallback: '安全作业', pages: ['projects', 'assets', 'vulnerabilities', 'tasks', 'workflows', 'webshell', 'c2', 'chat-files'] },
+    { id: 'capabilities', i18n: 'navGroups.capabilities', fallback: '能力中心', pages: ['plugin-hub', 'mcp', 'knowledge', 'skills', 'agents', 'roles'] },
+    { id: 'platform', i18n: 'navGroups.administration', fallback: '平台管理', pages: ['platform-rbac', 'settings', 'api-docs'] }
 ];
 
 /** 扁平页签列表，用于标题解析和导航高亮。 */

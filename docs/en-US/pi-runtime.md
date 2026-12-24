@@ -1,6 +1,6 @@
 # Pi runtime
 
-CyberStrikeAI uses Pi 1.7.0 as its only runtime. Go owns business state, permissions, MCP execution, evidence, and delivery checks; an isolated Node worker hosts the Pi SDK. The source repository is [Sycun/CyberStrikeAI](https://github.com/Sycun/CyberStrikeAI).
+CyberStrikeAI uses Pi 1.10.0 as its only runtime. Go owns business state, permissions, MCP execution, evidence, and delivery checks; an isolated Node worker hosts the Pi SDK. The source repository is [Sycun/CyberStrikeAI](https://github.com/Sycun/CyberStrikeAI).
 
 Prefer public APIs from the pinned Pi SDK. Add host or worker logic where project permissions, business records, or compatibility require it.
 
@@ -17,13 +17,15 @@ The launcher and self-update build prepare the worker. The new server also prepa
 
 After pulling a worker fix into a source installation, run `bash scripts/build-pi-runtime.sh` in that installation before restarting the service. If `agent_runtime.worker_path` is set, make sure it points to the rebuilt worker. Keep existing session files: the worker corrects interrupted OpenAI-compatible tool batches when preparing model requests.
 
-Chat Completions channels outside the native OpenAI service send instructions with the `system` role. This prevents Pi from switching to an unsupported `developer` role when thinking is enabled, while preserving the configured reasoning options. Primary models, fallback models and background generation share this setting. Native OpenAI channels and the Responses/Anthropic protocols keep the SDK's role handling.
+Chat Completions channels outside the native OpenAI service send instructions with the `system` role. This prevents Pi from switching to an unsupported `developer` role when thinking is enabled. Reasoning wire parameters are generated natively by Pi through `compat.thinkingFormat` (`deepseek`, `openai`, `qwen`, `qwen-chat-template`, `chat-template`, `zai`, `openrouter`, `together`, `string-thinking`, with `output_config_effort` remaining an `extra_request_fields` extension) and `thinkingLevelMap` (preserving `xhigh`/`max` passthrough and `off -> none` on supported official OpenAI models); `mode: auto` without an explicit `effort` omits reasoning parameters so the provider's server default applies. Primary models, fallback models and background generation share this mapping. Native OpenAI channels and the Responses/Anthropic protocols keep the SDK's role and reasoning handling. External MCP tools carry their server `namespace` into Pi for `codemode` (`api()` lookup and deferred namespace listings) and `tool_search`.
 
 ## Configuration
 
 `agent_runtime.engine` accepts only `pi` (also the default). The former engine and dependencies have been removed. Optional `node_path`, `worker_path`, and `session_dir` control deployment. The retired `agent_runtime.purge` key is ignored on load and removed when system settings are saved.
 
 The model worker uses HTTP/1.1 and respects the service's `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` environment variables. Model redirects stay on the original origin to protect credentials.
+
+For Chat Completions gateways that omit `finish_reason`, the worker adds a text completion event only after receiving text and an explicit SSE `[DONE]` marker. The added event carries `_cyberstrike_compat: done_without_finish_reason` for diagnostics. Bare EOF, empty or reasoning-only responses, refusals, tool calls and error events do not qualify. Existing finish reasons such as `length` and `content_filter` are preserved. If `Stream ended without finish_reason` persists, inspect the actual stream; a successful non-streaming API check does not establish stream completeness.
 
 Deleting a conversation turn removes all of its persisted Pi mode/child sessions and advances a database revision; the next request imports the remaining database history. A running conversation must be stopped before deleting a turn. Session roots are retained in the database across configuration changes and restarts so deletion cleans both old and new locations.
 

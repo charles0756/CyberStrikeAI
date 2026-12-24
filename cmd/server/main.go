@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"cyberstrike-ai/internal/app"
+	"cyberstrike-ai/internal/backup"
 	"cyberstrike-ai/internal/config"
 	"cyberstrike-ai/internal/database"
 	"cyberstrike-ai/internal/logger"
@@ -33,10 +34,12 @@ func main() {
 	checkIsolation := flag.Bool("check-process-isolation", false, "Probe task containment and cleanup, then exit without starting services")
 	checkUpdate := flag.Bool("check-update", false, "Report whether this installation's own repository has anything newer, then exit")
 	applyUpdate := flag.Bool("update", false, "Fast-forward this installation to its own remote, rebuild the binary, and exit")
+	allowDowngrade := flag.Bool("allow-downgrade", false, "Confirm resetting from Beta development commits back to the latest stable release tag during --update")
 	updateRollback := flag.Bool("update-rollback", false, "Undo the last --update: back to the commit and binary kept before it")
+	restoreBackup := flag.String("restore-backup", "", "Restore a verified backup while the server is stopped, then exit")
 	flag.Parse()
 
-	if handled, code := updateCommandIfNeeded(strings.TrimSpace(*configPath), *checkUpdate, *applyUpdate, *updateRollback); handled {
+	if handled, code := updateCommandWithOptions(strings.TrimSpace(*configPath), *checkUpdate, *applyUpdate, *updateRollback, *allowDowngrade); handled {
 		os.Exit(code)
 	}
 
@@ -80,6 +83,35 @@ func main() {
 	cfg, err := config.Load(cp)
 	if err != nil {
 		fmt.Printf("Failed to load config: %v\n", err)
+		return
+	}
+	if *restoreBackup != "" {
+		passphrase := os.Getenv("CSAI_BACKUP_PASSPHRASE")
+		encrypted, encErr := backup.IsEncryptedFile(*restoreBackup)
+		if encErr != nil {
+			fmt.Fprintln(os.Stderr, encErr)
+			os.Exit(1)
+		}
+		if encrypted && strings.TrimSpace(passphrase) == "" {
+			if term.IsTerminal(int(os.Stdin.Fd())) {
+				fmt.Fprint(os.Stderr, "Enter backup decryption passphrase: ")
+				rawPass, passErr := term.ReadPassword(int(os.Stdin.Fd()))
+				fmt.Fprintln(os.Stderr)
+				if passErr != nil {
+					fmt.Fprintln(os.Stderr, "Failed to read backup passphrase:", passErr)
+					os.Exit(1)
+				}
+				passphrase = string(rawPass)
+			} else {
+				fmt.Fprintln(os.Stderr, "Encrypted backup requires CSAI_BACKUP_PASSPHRASE environment variable or an interactive terminal.")
+				os.Exit(1)
+			}
+		}
+		if err := app.RestoreBackupWithPassphrase(context.Background(), cfg, cp, *restoreBackup, passphrase); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("Backup restored. Tasks remain paused; start the server normally.")
 		return
 	}
 	if localConfig.Created {

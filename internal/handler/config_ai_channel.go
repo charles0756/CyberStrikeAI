@@ -25,6 +25,8 @@ type AIChannelUpdate struct {
 	ContextWindow       *int    `json:"context_window,omitempty"`
 	MaxTotalTokens      *int    `json:"max_total_tokens,omitempty"`
 	MaxCompletionTokens *int    `json:"max_completion_tokens,omitempty"`
+	// Omitted leaves the current headers alone, an explicit {} clears them.
+	Headers *map[string]string `json:"headers,omitempty"`
 }
 
 func (u AIChannelUpdate) merge(cfg *config.Config) (*config.AIConfig, error) {
@@ -45,9 +47,16 @@ func (u AIChannelUpdate) merge(cfg *config.Config) (*config.AIConfig, error) {
 			return nil, fmt.Errorf("请先将其他通道设为默认，再删除此通道")
 		}
 		for _, fallback := range cfg.MultiAgent.Runtime.ModelFailoverChannels {
-			if strings.TrimSpace(fallback) != "" && config.NormalizeAIChannelID(fallback) == config.NormalizeAIChannelID(id) {
+			fb := strings.TrimSpace(fallback)
+			if fb == "" {
+				continue
+			}
+			if _, resolvedID, ok := ai.ResolveChannel(fb); (ok && resolvedID == id) || strings.EqualFold(fb, id) {
 				return nil, fmt.Errorf("此通道已用于模型故障切换，请先将它从 model_failover_channels 中移除")
 			}
+		}
+		if strings.TrimSpace(cfg.Vision.ChannelID) != "" && config.NormalizeAIChannelID(cfg.Vision.ChannelID) == config.NormalizeAIChannelID(id) {
+			return nil, fmt.Errorf("此通道已用于视觉分析，请先在视觉分析中切换其他通道")
 		}
 		delete(ai.Channels, id)
 		return &ai, nil
@@ -74,6 +83,7 @@ func (u AIChannelUpdate) merge(cfg *config.Config) (*config.AIConfig, error) {
 	if !u.Create && (!ok || id == "") {
 		return nil, fmt.Errorf("通道已不存在，请刷新配置后重试")
 	}
+	stored := ch
 	if u.ImageInput != nil {
 		switch strings.TrimSpace(*u.ImageInput) {
 		case "", "auto":
@@ -99,6 +109,38 @@ func (u AIChannelUpdate) merge(cfg *config.Config) (*config.AIConfig, error) {
 	} {
 		if field.value != nil {
 			*field.target = strings.TrimSpace(*field.value)
+		}
+	}
+	// Compare the resolved API key, including when migrating the legacy
+	// openai section which has no ai.channels entry in the secret snapshot.
+	if ch.APIKey == maskedSecret {
+		if stored.APIKey == "" || stored.APIKey == maskedSecret {
+			return nil, fmt.Errorf("通道没有已保存凭据，请填写 API Key")
+		}
+		ch.APIKey = stored.APIKey
+	}
+	sameIdentity := sameChannelHeaderIdentity(ch.Provider, ch.BaseURL, ch.APIKey, stored.Provider, stored.BaseURL, stored.APIKey)
+	if u.Headers == nil {
+		if !sameIdentity && len(stored.Headers) > 0 {
+			return nil, fmt.Errorf("模型身份或地址已改变，请重新填写或清空请求头")
+		}
+	} else {
+		if err := validateChannelHeaders(*u.Headers); err != nil {
+			return nil, err
+		}
+		ch.Headers = maps.Clone(*u.Headers)
+		for name, value := range ch.Headers {
+			if value != maskedSecret {
+				continue
+			}
+			if !sameIdentity {
+				return nil, fmt.Errorf("模型身份或地址已改变，请重新填写或清空请求头")
+			}
+			restored, err := storedHeaderValue(stored.Headers, name)
+			if err != nil {
+				return nil, err
+			}
+			ch.Headers[name] = restored
 		}
 	}
 	for _, field := range []struct {

@@ -4,15 +4,18 @@ import { Button, Divider, Input, Radio, RadioGroup, Select, Space, Switch, TextA
 import { api } from '../../lib/http';
 import { useT } from '../../lib/i18n';
 import { SectionCard, confirmAction, toastError, toastSuccess } from '../../components/ui';
-import { PROJECT_STATUS, errText } from './helpers';
+import { projectStatusOptions, errText } from './helpers';
+import ProjectCredentialsSection from './credentials-section';
 
 const { Text } = Typography;
 
-const SCOPE_EXAMPLE = {
-    targets: ['https://example.com'],
-    exclude: ['*.cdn.example.com'],
-    notes: '仅授权 Web 应用层测试'
-};
+function scopeExample(t) {
+    return {
+        targets: ['https://example.com'],
+        exclude: ['*.cdn.example.com'],
+        notes: t('projects.scopeNoteAuthorizedWebOnly', null, '仅授权 Web 应用层测试')
+    };
+}
 
 function readScopeObject(raw) {
     try {
@@ -23,7 +26,7 @@ function readScopeObject(raw) {
     }
 }
 
-export default function SettingsPanel({ project, canWrite, canDelete, onChanged, onDeleted }) {
+export default function SettingsPanel({ project, canWrite, canDelete, onChanged, onDelete }) {
     const t = useT();
     const labelId = useId();
     const [form, setForm] = useState({ name: '', description: '', scope_json: '', lessons_mode: 'off', status: 'active', pinned: false });
@@ -74,7 +77,7 @@ export default function SettingsPanel({ project, canWrite, canDelete, onChanged,
         }
     };
 
-    const insertExample = () => update({ scope_json: JSON.stringify(SCOPE_EXAMPLE, null, 2) });
+    const insertExample = () => update({ scope_json: JSON.stringify(scopeExample(t), null, 2) });
 
     const save = async () => {
         const name = form.name.trim();
@@ -132,23 +135,6 @@ export default function SettingsPanel({ project, canWrite, canDelete, onChanged,
         });
     };
 
-    const remove = () => {
-        confirmAction({
-            title: t('projects.deleteProject', null, '删除项目'),
-            content: t('projects.confirmDeleteProject', null, '确定删除该项目？事实将一并删除，对话将解除绑定。'),
-            okText: t('common.delete', null, '删除'),
-            onOk: async () => {
-                try {
-                    await api.del(`/projects/${project.id}`);
-                    toastSuccess(t('projects.deleteProject', null, '删除项目'));
-                    onDeleted?.(project.id);
-                } catch (error) {
-                    toastError(errText(error, t('projects.deleteFailed', null, '删除失败')));
-                }
-            }
-        });
-    };
-
     if (!project) {
         return (
             <SectionCard title={t('projects.tabSettings', null, '设置')}>
@@ -178,7 +164,7 @@ export default function SettingsPanel({ project, canWrite, canDelete, onChanged,
                     <Select
                         value={form.status}
                         disabled={!canWrite}
-                        optionList={PROJECT_STATUS}
+                        optionList={projectStatusOptions(t)}
                         onChange={value => update({ status: value })}
                         style={{ width: '100%' }}
                     />
@@ -275,6 +261,19 @@ export default function SettingsPanel({ project, canWrite, canDelete, onChanged,
                                 {noiseProfiles.map(({ value, label }) => <Radio key={value} value={value}>{label}</Radio>)}
                             </RadioGroup>
                         </div>
+                        <div className="project-switch-row">
+                            <Switch
+                                aria-labelledby={`${labelId}-strict-targets`}
+                                checked={Boolean(scope.strict_targets)}
+                                disabled={!canWrite}
+                                onChange={checked => updateScope({ strict_targets: checked })}
+                            />
+                            <Text size="small">
+                                <span id={`${labelId}-strict-targets`}>
+                                    {t('projects.strictTargets', null, '开启目标白名单严格模式（除默认拦截 exclude 外，全入口同时拦截不在 targets 内的目标）')}
+                                </span>
+                            </Text>
+                        </div>
                     </>
                 )}
             </div>
@@ -300,13 +299,19 @@ export default function SettingsPanel({ project, canWrite, canDelete, onChanged,
                 ) : null}
             </div>
 
+            <ProjectCredentialsSection
+                projectId={project?.id}
+                scopeTargets={Array.isArray(scope?.targets) ? scope.targets : []}
+                canWrite={canWrite}
+            />
+
             <Divider margin="12px" />
             <div className="project-danger-zone">
                 <div>
                     <Text strong>{t('projects.dangerZoneTitle', null, '危险操作')}</Text>
                     <div>
                         <Text type="tertiary" size="small">
-                            {t('projects.dangerZoneHint', null, '在项目列表选择「已归档」可查看归档项目。删除项目会永久删除项目记忆。')}
+                            {t('projects.dangerZoneHint', null, '归档项目可以恢复。永久删除会同时清除项目数据和服务器文件。')}
                         </Text>
                     </div>
                 </div>
@@ -314,7 +319,7 @@ export default function SettingsPanel({ project, canWrite, canDelete, onChanged,
                     <Button disabled={!canWrite} onClick={toggleArchive}>
                         {archived ? t('projects.restoreProjectActive', null, '恢复为进行中') : t('projects.archiveProject', null, '归档')}
                     </Button>
-                    <Button type="danger" disabled={!canDelete} onClick={remove}>
+                    <Button type="danger" disabled={!canDelete} onClick={() => onDelete(project)}>
                         {t('projects.deleteProject', null, '删除项目')}
                     </Button>
                 </Space>

@@ -24,7 +24,7 @@ type ConversationProjectGroup struct {
 }
 
 // ListConversationProjectGroups counts matching, accessible conversations by project.
-func (db *DB) ListConversationProjectGroups(search, userID, scope string) ([]ConversationProjectGroup, error) {
+func (db *DB) ListConversationProjectGroups(search, userID, scope string, archiveFilter ...string) ([]ConversationProjectGroup, error) {
 	where := " WHERE 1 = 1"
 	var args []interface{}
 	if search != "" {
@@ -33,6 +33,7 @@ func (db *DB) ListConversationProjectGroups(search, userID, scope string) ([]Con
 		pattern := "%" + search + "%"
 		args = append(args, pattern, pattern)
 	}
+	where, args = appendConversationArchiveFilter(where, args, resolveConversationArchiveFilter(archiveFilter...), "c")
 	where, args = appendConversationAccessFilter(where, args, userID, scope, "c")
 	rows, err := db.Query(`SELECT TRIM(COALESCE(c.project_id, '')), COUNT(*) FROM conversations c`+where+`
 		GROUP BY 1 ORDER BY MAX(c.updated_at) DESC, 1`, args...)
@@ -53,16 +54,20 @@ func (db *DB) ListConversationProjectGroups(search, userID, scope string) ([]Con
 
 // Conversation 对话
 type Conversation struct {
-	ID        string               `json:"id"`
-	Title     string               `json:"title"`
-	ProjectID string               `json:"projectId,omitempty"`
-	RoleName  string               `json:"roleName,omitempty"`
-	AgentMode string               `json:"agentMode,omitempty"`
-	Pinned    bool                 `json:"pinned"`
-	CreatedAt time.Time            `json:"createdAt"`
-	UpdatedAt time.Time            `json:"updatedAt"`
-	Messages  []Message            `json:"messages,omitempty"`
-	Retest    *VulnerabilityRetest `json:"retest,omitempty"`
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	ProjectID string `json:"projectId,omitempty"`
+	RoleName  string `json:"roleName,omitempty"`
+	AgentMode string `json:"agentMode,omitempty"`
+	// AgentProfile 对话选择的编排配置（主代理 ID）；空表示沿用项目默认或模式默认主代理。
+	AgentProfile string               `json:"agentProfile,omitempty"`
+	Pinned       bool                 `json:"pinned"`
+	Archived     bool                 `json:"archived"`
+	ArchivedAt   *time.Time           `json:"archivedAt,omitempty"`
+	CreatedAt    time.Time            `json:"createdAt"`
+	UpdatedAt    time.Time            `json:"updatedAt"`
+	Messages     []Message            `json:"messages,omitempty"`
+	Retest       *VulnerabilityRetest `json:"retest,omitempty"`
 }
 
 // Message 消息
@@ -74,8 +79,10 @@ type Message struct {
 	ReasoningContent string                   `json:"reasoningContent,omitempty"`
 	MCPExecutionIDs  []string                 `json:"mcpExecutionIds,omitempty"`
 	ProcessDetails   []map[string]interface{} `json:"processDetails,omitempty"`
-	CreatedAt        time.Time                `json:"createdAt"`
-	UpdatedAt        time.Time                `json:"updatedAt"`
+	// TurnStartedAt is the logical start of a chained Agent turn (e.g. ASM continuation).
+	TurnStartedAt *time.Time `json:"turnStartedAt,omitempty"`
+	CreatedAt     time.Time  `json:"createdAt"`
+	UpdatedAt     time.Time  `json:"updatedAt"`
 }
 
 // CreateConversation 创建新对话
@@ -376,15 +383,16 @@ func (db *DB) ConversationExists(id string) (bool, error) {
 func (db *DB) GetConversation(id string) (*Conversation, error) {
 	var conv Conversation
 	var createdAt, updatedAt string
-	var pinned int
+	var pinned, archived int
+	var archivedAt sql.NullString
 
 	var projectID sql.NullString
 	var roleName sql.NullString
 	var agentMode sql.NullString
 	err := db.QueryRow(
-		"SELECT id, title, pinned, created_at, updated_at, project_id, role_name, agent_mode FROM conversations WHERE id = ?",
+		"SELECT id, title, pinned, COALESCE(archived, 0), archived_at, created_at, updated_at, project_id, role_name, agent_mode, COALESCE(agent_profile, '') FROM conversations WHERE id = ?",
 		id,
-	).Scan(&conv.ID, &conv.Title, &pinned, &createdAt, &updatedAt, &projectID, &roleName, &agentMode)
+	).Scan(&conv.ID, &conv.Title, &pinned, &archived, &archivedAt, &createdAt, &updatedAt, &projectID, &roleName, &agentMode, &conv.AgentProfile)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("对话不存在")
@@ -420,6 +428,8 @@ func (db *DB) GetConversation(id string) (*Conversation, error) {
 	}
 
 	conv.Pinned = pinned != 0
+	conv.Archived = archived != 0
+	conv.ArchivedAt = parseNullableDBTime(archivedAt)
 
 	// 加载消息
 	messages, err := db.GetMessages(id)
@@ -470,15 +480,16 @@ func (db *DB) GetConversation(id string) (*Conversation, error) {
 func (db *DB) GetConversationLite(id string) (*Conversation, error) {
 	var conv Conversation
 	var createdAt, updatedAt string
-	var pinned int
+	var pinned, archived int
+	var archivedAt sql.NullString
 
 	var projectID sql.NullString
 	var roleName sql.NullString
 	var agentMode sql.NullString
 	err := db.QueryRow(
-		"SELECT id, title, pinned, created_at, updated_at, project_id, role_name, agent_mode FROM conversations WHERE id = ?",
+		"SELECT id, title, pinned, COALESCE(archived, 0), archived_at, created_at, updated_at, project_id, role_name, agent_mode, COALESCE(agent_profile, '') FROM conversations WHERE id = ?",
 		id,
-	).Scan(&conv.ID, &conv.Title, &pinned, &createdAt, &updatedAt, &projectID, &roleName, &agentMode)
+	).Scan(&conv.ID, &conv.Title, &pinned, &archived, &archivedAt, &createdAt, &updatedAt, &projectID, &roleName, &agentMode, &conv.AgentProfile)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("对话不存在")
@@ -514,6 +525,8 @@ func (db *DB) GetConversationLite(id string) (*Conversation, error) {
 	}
 
 	conv.Pinned = pinned != 0
+	conv.Archived = archived != 0
+	conv.ArchivedAt = parseNullableDBTime(archivedAt)
 
 	// 加载消息（不加载 process_details / reasoning_content，减少历史会话切换 payload）
 	messages, err := db.GetMessagesLite(id)
@@ -538,15 +551,16 @@ const (
 func (db *DB) GetConversationSummary(id string) (*Conversation, error) {
 	var conv Conversation
 	var createdAt, updatedAt string
-	var pinned int
+	var pinned, archived int
+	var archivedAt sql.NullString
 
 	var projectID sql.NullString
 	var roleName sql.NullString
 	var agentMode sql.NullString
 	err := db.QueryRow(
-		"SELECT id, title, pinned, created_at, updated_at, project_id, role_name, agent_mode FROM conversations WHERE id = ?",
+		"SELECT id, title, pinned, COALESCE(archived, 0), archived_at, created_at, updated_at, project_id, role_name, agent_mode, COALESCE(agent_profile, '') FROM conversations WHERE id = ?",
 		id,
-	).Scan(&conv.ID, &conv.Title, &pinned, &createdAt, &updatedAt, &projectID, &roleName, &agentMode)
+	).Scan(&conv.ID, &conv.Title, &pinned, &archived, &archivedAt, &createdAt, &updatedAt, &projectID, &roleName, &agentMode, &conv.AgentProfile)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("对话不存在")
@@ -566,6 +580,8 @@ func (db *DB) GetConversationSummary(id string) (*Conversation, error) {
 	conv.CreatedAt = parseDBTime(createdAt)
 	conv.UpdatedAt = parseDBTime(updatedAt)
 	conv.Pinned = pinned != 0
+	conv.Archived = archived != 0
+	conv.ArchivedAt = parseNullableDBTime(archivedAt)
 
 	messages, err := db.GetMessages(id)
 	if err != nil {
@@ -863,6 +879,25 @@ func (db *DB) SetConversationAgentMode(id, agentMode string) error {
 	return nil
 }
 
+// SetConversationAgentProfile 保存对话选择的编排配置；空字符串表示沿用项目默认或模式默认主代理。
+func (db *DB) SetConversationAgentProfile(id, profileID string) error {
+	_, err := db.Exec("UPDATE conversations SET agent_profile = ? WHERE id = ?", strings.TrimSpace(profileID), id)
+	if err != nil {
+		return fmt.Errorf("更新对话编排配置失败: %w", err)
+	}
+	return nil
+}
+
+// GetConversationAgentProfile 读取对话保存的编排配置。
+func (db *DB) GetConversationAgentProfile(id string) (string, error) {
+	var profile string
+	err := db.QueryRow("SELECT COALESCE(agent_profile, '') FROM conversations WHERE id = ?", id).Scan(&profile)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return strings.TrimSpace(profile), err
+}
+
 func conversationProjectIDColumn(alias string) string {
 	if alias != "" {
 		return alias + ".project_id"
@@ -908,20 +943,23 @@ func appendConversationAccessFilter(where string, args []interface{}, userID, sc
 }
 
 // CountConversations 统计对话数量。
-func (db *DB) CountConversations(search, projectID string) (int, error) {
+func (db *DB) CountConversations(search, projectID string, archiveFilter ...string) (int, error) {
 	var count int
 	var err error
+	archiveMode := resolveConversationArchiveFilter(archiveFilter...)
 	if search != "" {
 		searchPattern := "%" + search + "%"
 		where := ` WHERE (c.title LIKE ?
 			    OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content LIKE ?))`
 		args := []interface{}{searchPattern, searchPattern}
 		where, args = appendConversationProjectFilter(where, args, projectID, "c")
+		where, args = appendConversationArchiveFilter(where, args, archiveMode, "c")
 		err = db.QueryRow(`SELECT COUNT(*) FROM conversations c`+where, args...).Scan(&count)
 	} else {
 		where := ""
 		args := []interface{}{}
 		where, args = appendConversationProjectFilter(where, args, projectID, "")
+		where, args = appendConversationArchiveFilter(where, args, archiveMode, "")
 		if where != "" {
 			where = " WHERE" + strings.TrimPrefix(where, " AND")
 		}
@@ -933,21 +971,24 @@ func (db *DB) CountConversations(search, projectID string) (int, error) {
 	return count, nil
 }
 
-func (db *DB) CountConversationsForAccess(search, projectID, userID, scope string) (int, error) {
+func (db *DB) CountConversationsForAccess(search, projectID, userID, scope string, archiveFilter ...string) (int, error) {
 	var count int
 	var err error
+	archiveMode := resolveConversationArchiveFilter(archiveFilter...)
 	if search != "" {
 		searchPattern := "%" + search + "%"
 		where := ` WHERE (c.title LIKE ?
 			    OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content LIKE ?))`
 		args := []interface{}{searchPattern, searchPattern}
 		where, args = appendConversationProjectFilter(where, args, projectID, "c")
+		where, args = appendConversationArchiveFilter(where, args, archiveMode, "c")
 		where, args = appendConversationAccessFilter(where, args, userID, scope, "c")
 		err = db.QueryRow(`SELECT COUNT(*) FROM conversations c`+where, args...).Scan(&count)
 	} else {
 		where := ""
 		args := []interface{}{}
 		where, args = appendConversationProjectFilter(where, args, projectID, "")
+		where, args = appendConversationArchiveFilter(where, args, archiveMode, "")
 		where, args = appendConversationAccessFilter(where, args, userID, scope, "")
 		if where != "" {
 			where = " WHERE" + strings.TrimPrefix(where, " AND")
@@ -973,9 +1014,10 @@ func conversationOrderClause(sortBy, tableAlias string) string {
 }
 
 // ListConversations 列出所有对话
-func (db *DB) ListConversations(limit, offset int, search, sortBy, projectID string) ([]*Conversation, error) {
+func (db *DB) ListConversations(limit, offset int, search, sortBy, projectID string, archiveFilter ...string) ([]*Conversation, error) {
 	var rows *sql.Rows
 	var err error
+	archiveMode := resolveConversationArchiveFilter(archiveFilter...)
 
 	if search != "" {
 		// 使用 EXISTS 子查询代替 LEFT JOIN + DISTINCT，避免大表笛卡尔积
@@ -985,9 +1027,10 @@ func (db *DB) ListConversations(limit, offset int, search, sortBy, projectID str
 			    OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content LIKE ?))`
 		args := []interface{}{searchPattern, searchPattern}
 		where, args = appendConversationProjectFilter(where, args, projectID, "c")
+		where, args = appendConversationArchiveFilter(where, args, archiveMode, "c")
 		args = append(args, limit, offset)
 		rows, err = db.Query(
-			`SELECT c.id, c.title, COALESCE(c.pinned, 0), c.created_at, c.updated_at, c.project_id, c.role_name, c.agent_mode
+			`SELECT c.id, c.title, COALESCE(c.pinned, 0), COALESCE(c.archived, 0), c.archived_at, c.created_at, c.updated_at, c.project_id, c.role_name, c.agent_mode
 			 FROM conversations c`+where+`
 			 `+orderClause+`
 			 LIMIT ? OFFSET ?`,
@@ -998,12 +1041,13 @@ func (db *DB) ListConversations(limit, offset int, search, sortBy, projectID str
 		where := ""
 		args := []interface{}{}
 		where, args = appendConversationProjectFilter(where, args, projectID, "")
+		where, args = appendConversationArchiveFilter(where, args, archiveMode, "")
 		if where != "" {
 			where = " WHERE" + strings.TrimPrefix(where, " AND")
 		}
 		args = append(args, limit, offset)
 		rows, err = db.Query(
-			"SELECT id, title, COALESCE(pinned, 0), created_at, updated_at, project_id, role_name, agent_mode FROM conversations"+where+" "+orderClause+" LIMIT ? OFFSET ?",
+			"SELECT id, title, COALESCE(pinned, 0), COALESCE(archived, 0), archived_at, created_at, updated_at, project_id, role_name, agent_mode FROM conversations"+where+" "+orderClause+" LIMIT ? OFFSET ?",
 			args...,
 		)
 	}
@@ -1015,12 +1059,13 @@ func (db *DB) ListConversations(limit, offset int, search, sortBy, projectID str
 	return scanConversationRows(rows)
 }
 
-func (db *DB) ListConversationsForAccess(limit, offset int, search, sortBy, projectID, userID, scope string) ([]*Conversation, error) {
+func (db *DB) ListConversationsForAccess(limit, offset int, search, sortBy, projectID, userID, scope string, archiveFilter ...string) ([]*Conversation, error) {
 	if scope == RBACScopeAll || strings.TrimSpace(userID) == "" {
-		return db.ListConversations(limit, offset, search, sortBy, projectID)
+		return db.ListConversations(limit, offset, search, sortBy, projectID, archiveFilter...)
 	}
 	var rows *sql.Rows
 	var err error
+	archiveMode := resolveConversationArchiveFilter(archiveFilter...)
 	if search != "" {
 		searchPattern := "%" + search + "%"
 		orderClause := conversationOrderClause(sortBy, "c")
@@ -1028,10 +1073,11 @@ func (db *DB) ListConversationsForAccess(limit, offset int, search, sortBy, proj
 			    OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content LIKE ?))`
 		args := []interface{}{searchPattern, searchPattern}
 		where, args = appendConversationProjectFilter(where, args, projectID, "c")
+		where, args = appendConversationArchiveFilter(where, args, archiveMode, "c")
 		where, args = appendConversationAccessFilter(where, args, userID, scope, "c")
 		args = append(args, limit, offset)
 		rows, err = db.Query(
-			`SELECT c.id, c.title, COALESCE(c.pinned, 0), c.created_at, c.updated_at, c.project_id, c.role_name, c.agent_mode
+			`SELECT c.id, c.title, COALESCE(c.pinned, 0), COALESCE(c.archived, 0), c.archived_at, c.created_at, c.updated_at, c.project_id, c.role_name, c.agent_mode
 			 FROM conversations c`+where+`
 			 `+orderClause+`
 			 LIMIT ? OFFSET ?`, args...)
@@ -1040,13 +1086,14 @@ func (db *DB) ListConversationsForAccess(limit, offset int, search, sortBy, proj
 		where := ""
 		args := []interface{}{}
 		where, args = appendConversationProjectFilter(where, args, projectID, "")
+		where, args = appendConversationArchiveFilter(where, args, archiveMode, "")
 		where, args = appendConversationAccessFilter(where, args, userID, scope, "")
 		if where != "" {
 			where = " WHERE" + strings.TrimPrefix(where, " AND")
 		}
 		args = append(args, limit, offset)
 		rows, err = db.Query(
-			"SELECT id, title, COALESCE(pinned, 0), created_at, updated_at, project_id, role_name, agent_mode FROM conversations"+where+" "+orderClause+" LIMIT ? OFFSET ?",
+			"SELECT id, title, COALESCE(pinned, 0), COALESCE(archived, 0), archived_at, created_at, updated_at, project_id, role_name, agent_mode FROM conversations"+where+" "+orderClause+" LIMIT ? OFFSET ?",
 			args...)
 	}
 	if err != nil {
@@ -1061,11 +1108,12 @@ func scanConversationRows(rows *sql.Rows) ([]*Conversation, error) {
 	for rows.Next() {
 		var conv Conversation
 		var createdAt, updatedAt string
-		var pinned int
+		var pinned, archived int
+		var archivedAt sql.NullString
 		var projectID sql.NullString
 		var roleName sql.NullString
 		var agentMode sql.NullString
-		if err := rows.Scan(&conv.ID, &conv.Title, &pinned, &createdAt, &updatedAt, &projectID, &roleName, &agentMode); err != nil {
+		if err := rows.Scan(&conv.ID, &conv.Title, &pinned, &archived, &archivedAt, &createdAt, &updatedAt, &projectID, &roleName, &agentMode); err != nil {
 			return nil, fmt.Errorf("扫描对话失败: %w", err)
 		}
 		if projectID.Valid {
@@ -1093,6 +1141,8 @@ func scanConversationRows(rows *sql.Rows) ([]*Conversation, error) {
 			conv.UpdatedAt, _ = time.Parse(time.RFC3339, updatedAt)
 		}
 		conv.Pinned = pinned != 0
+		conv.Archived = archived != 0
+		conv.ArchivedAt = parseNullableDBTime(archivedAt)
 		conversations = append(conversations, &conv)
 	}
 	return conversations, rows.Err()
@@ -1310,15 +1360,6 @@ func (db *DB) removeChatUploadDirs(conversationID string) {
 	}
 }
 
-func (db *DB) removeProjectScopedDirs(projectID string) {
-	// Agent reduction persisted tool outputs (tmp/reduction/projects/<id>/).
-	reductionBase := filepath.Join(db.agentReductionBaseDir(), "projects")
-	db.removeConversationScopedDir(reductionBase, projectID, "reduction")
-	// Agent download/analysis workspace (tmp/workspace/projects/<id>/).
-	workspaceBase := filepath.Join(db.agentWorkspaceBaseDir(), "projects")
-	db.removeConversationScopedDir(workspaceBase, projectID, "workspace")
-}
-
 // SaveAgentTrace 保存最后一轮代理消息轨迹与助手输出摘要。
 // SQLite 列名仍为 last_react_input / last_react_output，与历史库表兼容；语义上为「全模式代理轨迹」，非仅 ReAct。
 func (db *DB) SaveAgentTrace(conversationID, traceInputJSON, assistantOutput string) error {
@@ -1385,8 +1426,8 @@ func (db *DB) AddMessage(conversationID, role, content string, mcpExecutionIDs [
 	}
 
 	_, err := db.Exec(
-		"INSERT INTO messages (id, conversation_id, role, content, reasoning_content, mcp_execution_ids, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-		id, conversationID, role, content, "", mcpIDsJSON, now, now,
+		"INSERT INTO messages (id, conversation_id, role, content, reasoning_content, mcp_execution_ids, turn_started_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		id, conversationID, role, content, "", mcpIDsJSON, nil, now, now,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("添加消息失败: %w", err)
@@ -1408,6 +1449,19 @@ func (db *DB) AddMessage(conversationID, role, content string, mcpExecutionIDs [
 	}
 
 	return message, nil
+}
+
+// SetMessageTurnStartedAt persists the logical beginning of a chained Agent
+// execution without changing message chronology.
+func (db *DB) SetMessageTurnStartedAt(messageID string, startedAt time.Time) error {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" || startedAt.IsZero() {
+		return nil
+	}
+	if _, err := db.Exec("UPDATE messages SET turn_started_at = ? WHERE id = ?", startedAt.UTC(), messageID); err != nil {
+		return fmt.Errorf("更新消息逻辑开始时间失败: %w", err)
+	}
+	return nil
 }
 
 // UpdateAssistantMessageFinalize 更新助手消息终态（正文、MCP id、思考链聚合文本，供无轨迹回退时回放）。
@@ -1433,7 +1487,7 @@ func (db *DB) UpdateAssistantMessageFinalize(messageID, content string, mcpExecu
 // GetMessages 获取对话的所有消息
 func (db *DB) GetMessages(conversationID string) ([]Message, error) {
 	rows, err := db.Query(
-		"SELECT id, conversation_id, role, content, reasoning_content, mcp_execution_ids, created_at, updated_at FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC",
+		"SELECT id, conversation_id, role, content, reasoning_content, mcp_execution_ids, turn_started_at, created_at, updated_at FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC",
 		conversationID,
 	)
 	if err != nil {
@@ -1446,10 +1500,11 @@ func (db *DB) GetMessages(conversationID string) ([]Message, error) {
 		var msg Message
 		var reasoning sql.NullString
 		var mcpIDsJSON sql.NullString
+		var turnStartedAt sql.NullString
 		var createdAt string
 		var updatedAt sql.NullString
 
-		if err := rows.Scan(&msg.ID, &msg.ConversationID, &msg.Role, &msg.Content, &reasoning, &mcpIDsJSON, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&msg.ID, &msg.ConversationID, &msg.Role, &msg.Content, &reasoning, &mcpIDsJSON, &turnStartedAt, &createdAt, &updatedAt); err != nil {
 			return nil, fmt.Errorf("扫描消息失败: %w", err)
 		}
 		if reasoning.Valid {
@@ -1479,6 +1534,11 @@ func (db *DB) GetMessages(conversationID string) ([]Message, error) {
 		if msg.UpdatedAt.IsZero() {
 			msg.UpdatedAt = msg.CreatedAt
 		}
+		if turnStartedAt.Valid && strings.TrimSpace(turnStartedAt.String) != "" {
+			if parsed := parseDBTime(turnStartedAt.String); !parsed.IsZero() {
+				msg.TurnStartedAt = &parsed
+			}
+		}
 
 		// 解析MCP执行ID
 		if mcpIDsJSON.Valid && mcpIDsJSON.String != "" {
@@ -1496,7 +1556,7 @@ func (db *DB) GetMessages(conversationID string) ([]Message, error) {
 // GetMessagesLite 获取对话消息（不含 reasoning_content），用于历史会话快速切换。
 func (db *DB) GetMessagesLite(conversationID string) ([]Message, error) {
 	rows, err := db.Query(
-		"SELECT id, conversation_id, role, content, mcp_execution_ids, created_at, updated_at FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC",
+		"SELECT id, conversation_id, role, content, mcp_execution_ids, turn_started_at, created_at, updated_at FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC",
 		conversationID,
 	)
 	if err != nil {
@@ -1508,10 +1568,11 @@ func (db *DB) GetMessagesLite(conversationID string) ([]Message, error) {
 	for rows.Next() {
 		var msg Message
 		var mcpIDsJSON sql.NullString
+		var turnStartedAt sql.NullString
 		var createdAt string
 		var updatedAt sql.NullString
 
-		if err := rows.Scan(&msg.ID, &msg.ConversationID, &msg.Role, &msg.Content, &mcpIDsJSON, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&msg.ID, &msg.ConversationID, &msg.Role, &msg.Content, &mcpIDsJSON, &turnStartedAt, &createdAt, &updatedAt); err != nil {
 			return nil, fmt.Errorf("扫描消息失败: %w", err)
 		}
 
@@ -1535,6 +1596,11 @@ func (db *DB) GetMessagesLite(conversationID string) ([]Message, error) {
 		}
 		if msg.UpdatedAt.IsZero() {
 			msg.UpdatedAt = msg.CreatedAt
+		}
+		if turnStartedAt.Valid && strings.TrimSpace(turnStartedAt.String) != "" {
+			if parsed := parseDBTime(turnStartedAt.String); !parsed.IsZero() {
+				msg.TurnStartedAt = &parsed
+			}
 		}
 
 		if mcpIDsJSON.Valid && mcpIDsJSON.String != "" {
@@ -1894,7 +1960,7 @@ func (db *DB) GetProcessDetailsSummary(messageID string) (*ProcessDetailsSummary
 	var messageCreatedAt, messageUpdatedAt sql.NullString
 	var messageContent string
 	if err := db.QueryRow(
-		"SELECT created_at, updated_at, content FROM messages WHERE id = ?",
+		"SELECT COALESCE(turn_started_at, created_at), updated_at, content FROM messages WHERE id = ?",
 		messageID,
 	).Scan(&messageCreatedAt, &messageUpdatedAt, &messageContent); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("查询过程详情耗时失败: %w", err)

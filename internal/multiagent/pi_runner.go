@@ -63,7 +63,7 @@ func runPiSingle(ctx context.Context, cfg *config.Config, ag *agent.Agent, db *d
 	}
 	instruction := ag.SystemInstruction()
 	prompt := project.AppendSystemPromptBlock(instruction, extra)
-	prompt = project.AppendVisionImageAnalysisIfReady(prompt, cfg.Vision.Ready())
+	prompt = project.AppendVisionImageAnalysisIfReady(prompt, cfg.VisionReady())
 	return (&piRun{cfg: cfg, ag: ag, db: db, projectID: projectID, conversationID: conversationID, agentID: "main", systemPrompt: prompt,
 		systemPromptPrefix: instruction, history: history, roleTools: roleTools, progress: progress, reasoning: intent}).run(ctx, message)
 }
@@ -95,12 +95,33 @@ func runPiMulti(ctx context.Context, cfg *config.Config, ma *config.MultiAgentCo
 		if err != nil {
 			return nil, fmt.Errorf("load Pi agent roles: %w", err)
 		}
+		for _, w := range loaded.Warnings {
+			if logger != nil {
+				logger.Warn("agents 目录存在未加载或未生效的定义", zap.String("detail", w))
+			}
+		}
 		subs = agents.MergeYAMLAndMarkdown(subs, loaded.SubAgents)
 	}
+	profile, profileMode, err := SelectAgentProfile(loaded, ResolveAgentProfileID(ctx, db, conversationID, projectID), mode)
+	if err != nil {
+		return nil, err
+	}
+	mode = profileMode
+	if mode != "plan_execute" {
+		scoped, missing, scopeErr := scopeSubAgentsToProfile(subs, profile)
+		if scopeErr != nil {
+			return nil, scopeErr
+		}
+		if len(missing) > 0 && logger != nil {
+			logger.Warn("编排配置引用了不存在的子代理", zap.String("profile", profile.AgentName), zap.Strings("missing", missing))
+		}
+		subs = scoped
+	}
+	scopedByProfile := profile != nil && len(profile.SubAgents) > 0
 	if mode == "plan_execute" {
 		subs = []config.MultiAgentSubConfig{{ID: "executor", Description: "Execute one concrete plan step and return observed evidence", Instruction: ag.SystemInstruction(), RoleTools: roleTools}}
 	}
-	if len(subs) == 0 && !ma.WithoutGeneralSubAgent && mode != "supervisor" {
+	if len(subs) == 0 && !ma.WithoutGeneralSubAgent && mode != "supervisor" && !scopedByProfile {
 		subs = []config.MultiAgentSubConfig{{ID: "general", Description: "General task specialist", Instruction: ag.SystemInstruction(), RoleTools: roleTools}}
 	}
 	if len(subs) == 0 {
@@ -122,8 +143,9 @@ func runPiMulti(ctx context.Context, cfg *config.Config, ma *config.MultiAgentCo
 		registry[id] = sub
 		catalog = append(catalog, id+": "+sub.Description)
 	}
-	instruction, meta := resolveMainOrchestratorInstruction(mode, ma, loaded)
+	instruction, meta := resolveMainOrchestratorInstruction(mode, ma, profile)
 	prompt := project.AppendSystemPromptBlock(instruction, extra)
+	prompt = project.AppendVisionImageAnalysisIfReady(prompt, cfg.VisionReady())
 	prompt += "\n\nAvailable specialists:\n" + strings.Join(catalog, "\n") + "\nUse task to delegate a concrete objective. Each child receives only the tools permitted for it and this conversation. Verify evidence before reporting completion."
 	if mode == "plan_execute" {
 		prompt += "\nCreate a concrete plan using the available task-board tools or a concise plan in text. Delegate one step at a time to executor using task, examine the result, update the plan, and replan when evidence requires it. Finish with the verified deliverable."
@@ -132,7 +154,11 @@ func runPiMulti(ctx context.Context, cfg *config.Config, ma *config.MultiAgentCo
 	if meta != nil {
 		orchestratorMaxIterations = meta.MaxIterations
 	}
-	main := &piRun{cfg: cfg, ag: ag, db: db, projectID: projectID, conversationID: conversationID, agentID: "main", systemPrompt: prompt, systemPromptPrefix: instruction, history: history, roleTools: roleTools, progress: progress, reasoning: intent, sessionKey: mode, maxTurns: resolveMaxIterations(cfg, orchestratorMaxIterations)}
+	sessionKey := mode
+	if profile != nil && !profile.IsDefault {
+		sessionKey = mode + ":" + profile.AgentName
+	}
+	main := &piRun{cfg: cfg, ag: ag, db: db, projectID: projectID, conversationID: conversationID, agentID: "main", systemPrompt: prompt, systemPromptPrefix: instruction, history: history, roleTools: roleTools, progress: progress, reasoning: intent, sessionKey: sessionKey, maxTurns: resolveMaxIterations(cfg, orchestratorMaxIterations)}
 	str := map[string]any{"type": "string"}
 	main.extraTools = []agentruntime.Tool{
 		{Name: "task", Description: "Delegate a concrete task to a named specialist and return its evidence-backed result", Parameters: piToolSchema(map[string]any{"subagent_type": str, "description": str}, "subagent_type", "description")},
@@ -207,7 +233,7 @@ func runPiMulti(ctx context.Context, cfg *config.Config, ma *config.MultiAgentCo
 		}
 		// A child may narrow its parent's catalog, never expand it.
 		parentNames := main.availableCatalog
-		childPrompt := project.AppendSystemPromptBlock(sub.Instruction, extra) + "\n\nOriginal user task:\n" + message
+		childPrompt := project.AppendVisionImageAnalysisIfReady(project.AppendSystemPromptBlock(sub.Instruction, extra), cfg.VisionReady()) + "\n\nOriginal user task:\n" + message
 		child := &piRun{cfg: cfg, ag: ag, db: db, projectID: projectID, conversationID: conversationID, agentID: id, systemPrompt: childPrompt, systemPromptPrefix: sub.Instruction, roleTools: tools, catalogAllow: parentNames, progress: progress, reasoning: intent, child: true, sessionKey: call.ID, maxTurns: sub.MaxIterations}
 		res, err := child.run(callCtx, task)
 		if res == nil {
@@ -225,7 +251,7 @@ func runPiMulti(ctx context.Context, cfg *config.Config, ma *config.MultiAgentCo
 				content += "\n\n" + note
 			}
 		}
-		return agentruntime.ToolResult{Content: content, IsError: err != nil}, err
+		return agentruntime.ToolResult{Content: content, IsError: err != nil, Usage: res.Usage}, err
 	}
 	res, err := main.run(ctx, message)
 	if res != nil {
@@ -285,7 +311,7 @@ func (r *piRun) run(ctx context.Context, message string) (*RunResult, error) {
 			continue
 		}
 		allowed[d.Function.Name] = true
-		tools = append(tools, agentruntime.Tool{Name: d.Function.Name, Description: d.Function.Description, Parameters: d.Function.Parameters, OutputSchema: d.Function.OutputSchema, Annotations: d.Function.Annotations})
+		tools = append(tools, agentruntime.Tool{Name: d.Function.Name, Description: d.Function.Description, Parameters: d.Function.Parameters, OutputSchema: d.Function.OutputSchema, Annotations: d.Function.Annotations, Namespace: d.Function.Namespace})
 	}
 	for _, t := range localDefs {
 		if r.catalogAllow != nil && !r.catalogAllow[t.Name] {
@@ -335,9 +361,11 @@ func (r *piRun) run(ctx context.Context, message string) (*RunResult, error) {
 	}
 	runID := uuid.NewString()
 	prefix, dynamic := piSystemPromptParts(r.systemPrompt, r.systemPromptPrefix,
-		r.cfg.MultiAgent.Runtime.PromptCachePrefixSplit, r.cfg.Project.Enabled && strings.TrimSpace(r.projectID) != "")
+		r.cfg.MultiAgent.Runtime.PromptCachePrefixSplit, strings.TrimSpace(r.projectID) != "")
+	primaryModel := piModelConfig(oa, r.reasoning, r.conversationID)
+	annotatePiModelChannel(r.cfg, oa, &primaryModel)
 	req := agentruntime.Request{RunID: runID, ConversationID: r.conversationID, SystemPrompt: prefix, SystemPromptDynamic: dynamic, Message: message, History: history,
-		Model: piModelConfig(oa, r.reasoning, r.conversationID),
+		Model: primaryModel,
 		Tools: tools, SessionDir: filepath.Join(root, agentruntime.ConversationStorageKey(r.conversationID), key), MaxTurns: max}
 	if !r.child {
 		req.Images, _ = ctx.Value(chatImagesKey{}).([]agentruntime.Image)
@@ -383,22 +411,10 @@ func (r *piRun) run(ctx context.Context, message string) (*RunResult, error) {
 	}
 	req.RetryMax = r.cfg.MultiAgent.Runtime.ModelRetryMaxRetries
 	req.RetryMaxDelayMS = r.cfg.MultiAgent.Runtime.ModelRetryMaxBackoffSec * 1000
-	for _, id := range r.cfg.MultiAgent.Runtime.ModelFailoverChannels {
-		ch, _, ok := r.cfg.ResolveAIChannel(id)
-		if !ok {
-			return nil, fmt.Errorf("unknown fallback AI channel: %s", id)
-		}
-		if ch.Model == oa.Model && ch.BaseURL == oa.BaseURL && ch.Provider == oa.Provider {
-			continue
-		}
-		fallback := piModelConfig(ch, r.reasoning, r.conversationID)
-		req.FallbackModels = append(req.FallbackModels, fallback)
-		if cap := r.cfg.MultiAgent.Runtime.ModelFailoverMaxRetries; cap > 0 && len(req.FallbackModels) >= cap {
-			break
-		}
-	}
+	req.FallbackModels = buildPiFailoverModels(r.cfg, oa, r.reasoning, r.conversationID)
 	var idsMu sync.Mutex
 	var ids []string
+	var nestedUsage agentruntime.ToolUsage
 	plan := make(piRunPlan)
 	var progressMu sync.Mutex
 	var iteration atomic.Int32
@@ -495,6 +511,15 @@ func (r *piRun) run(ctx context.Context, message string) (*RunResult, error) {
 			result.Content = err.Error()
 			result.IsError = true
 		}
+		if result.Usage != nil && result.Usage.TotalTokens > 0 {
+			idsMu.Lock()
+			nestedUsage.Input += result.Usage.Input
+			nestedUsage.Output += result.Usage.Output
+			nestedUsage.CacheRead += result.Usage.CacheRead
+			nestedUsage.CacheWrite += result.Usage.CacheWrite
+			nestedUsage.TotalTokens += result.Usage.TotalTokens
+			idsMu.Unlock()
+		}
 		if options.Native == nil && !r.child && !result.IsError && (localNames[call.Name] || (extraNames[call.Name] && call.Name == "write_todos")) {
 			idsMu.Lock()
 			plan.observe(call, result.Content)
@@ -519,7 +544,7 @@ func (r *piRun) run(ctx context.Context, message string) (*RunResult, error) {
 		return result, err
 	}
 	var text, thought, streamPrefix string
-	var modelCalls, promptTokens, completionTokens, cacheRead, cacheWrite, reasoningTokens int
+	var modelCalls, rawInputTokens, promptTokens, completionTokens, cacheRead, cacheWrite, reasoningTokens int
 	reasonID := func() string { return fmt.Sprintf("%s-reasoning-%d", runID, iteration.Load()) }
 	emit := func(e agentruntime.Event) {
 		if options.Event != nil {
@@ -570,6 +595,7 @@ func (r *piRun) run(ctx context.Context, message string) (*RunResult, error) {
 			}
 			if json.Unmarshal(e.Data, &d) == nil {
 				modelCalls++
+				rawInputTokens += d.Message.Usage.Input
 				promptTokens += d.Message.Usage.Input + d.Message.Usage.CacheRead + d.Message.Usage.CacheWrite
 				completionTokens += d.Message.Usage.Output
 				cacheRead += d.Message.Usage.CacheRead
@@ -622,8 +648,41 @@ func (r *piRun) run(ctx context.Context, message string) (*RunResult, error) {
 					"attempt": retry.Attempt, "maxAttempts": retry.MaxAttempts, "delayMs": retry.DelayMS, "reasonCode": code,
 				})
 			}
-		} else if e.Type == "compaction_start" || e.Type == "model_failover" {
+		} else if e.Type == "compaction_start" {
 			progress("progress", e.Type, map[string]any{})
+		} else if e.Type == "model_failover" {
+			var fo struct {
+				Model           string `json:"model"`
+				Channel         int    `json:"channel"`
+				ChannelID       string `json:"channelId"`
+				ChannelName     string `json:"channelName"`
+				FromModel       string `json:"fromModel"`
+				FromChannelID   string `json:"fromChannelId"`
+				FromChannelName string `json:"fromChannelName"`
+				Reason          string `json:"reason"`
+			}
+			_ = json.Unmarshal(e.Data, &fo)
+			target := strings.TrimSpace(fo.ChannelName)
+			if target == "" {
+				target = strings.TrimSpace(fo.ChannelID)
+			}
+			if target != "" && fo.Model != "" && !strings.EqualFold(target, fo.Model) {
+				target = fmt.Sprintf("%s（%s）", target, fo.Model)
+			} else if target == "" {
+				target = fo.Model
+			}
+			if target == "" {
+				target = fmt.Sprintf("#%d", fo.Channel)
+			}
+			msg := fmt.Sprintf("🔀 当前模型通道请求异常，已自动切换至备用模型通道 %s。", target)
+			progress("pi_model_failover", msg, map[string]any{
+				"model":       fo.Model,
+				"channel":     fo.Channel,
+				"channelId":   fo.ChannelID,
+				"channelName": fo.ChannelName,
+				"fromModel":   fo.FromModel,
+				"reason":      fo.Reason,
+			})
 		}
 	}
 	bind := func(control agentruntime.Control) func() {
@@ -705,6 +764,24 @@ func (r *piRun) run(ctx context.Context, message string) (*RunResult, error) {
 			"promptTokens": promptTokens, "completionTokens": completionTokens, "totalTokens": promptTokens + completionTokens,
 			"cachedTokens": cacheRead, "cacheWriteTokens": cacheWrite, "reasoningTokens": reasoningTokens,
 		})
+	}
+	if out != nil {
+		idsMu.Lock()
+		total := promptTokens + completionTokens + nestedUsage.TotalTokens
+		if total > 0 {
+			out.Usage = &agentruntime.ToolUsage{
+				Kind:        "subagent",
+				Provider:    oa.Provider,
+				Model:       oa.Model,
+				Note:        r.agentID,
+				Input:       rawInputTokens + nestedUsage.Input,
+				Output:      completionTokens + nestedUsage.Output,
+				CacheRead:   cacheRead + nestedUsage.CacheRead,
+				CacheWrite:  cacheWrite + nestedUsage.CacheWrite,
+				TotalTokens: total,
+			}
+		}
+		idsMu.Unlock()
 	}
 	if r.child && out != nil {
 		progress("agent_reply", out.Response, map[string]any{"agentName": r.agentID})

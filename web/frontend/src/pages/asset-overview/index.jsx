@@ -2,7 +2,7 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Banner, Button, Empty, Progress, RadioGroup, Space, Typography } from '@douyinfe/semi-ui';
-import { IconArrowRight, IconRefresh, IconSearch } from '@douyinfe/semi-icons';
+import { IconArrowRight, IconBolt, IconRefresh, IconSearch } from '@douyinfe/semi-icons';
 import { api } from '../../lib/http';
 import { useAuth } from '../../lib/auth';
 import { formatNumber, relativeTime } from '../../lib/format';
@@ -12,16 +12,11 @@ import {
     DataTable, ErrorBanner, PageHeader, SectionCard, StatGrid
 } from '../../components/ui';
 import { ProtocolTag, RiskTag, TooltipText } from '../asset-library/components/AssetBits';
+import { sourceLabel } from '../asset-library/components/assetConstants';
 import { assetTargetLabel } from '../asset-library/components/assetTarget';
 import './page.css';
 
 const { Text } = Typography;
-
-const PERIODS = [
-    { value: 7, label: '7 天' },
-    { value: 30, label: '30 天' },
-    { value: 90, label: '90 天' }
-];
 
 function percentOf(count, total) {
     const value = Number(count || 0);
@@ -36,6 +31,7 @@ export default function AssetOverviewPage() {
     const { hasPermission, hasAnyPermission } = useAuth();
     const canRead = hasPermission('asset:read');
     const canCollect = hasAnyPermission(['asset:read', 'fofa:execute']);
+    const canASM = hasPermission('mcp:read');
     const [days, setDays] = useState(30);
 
     const statsRes = useResource(() => api.get('/assets/stats', { days }), [days], { skip: !canRead });
@@ -123,8 +119,8 @@ export default function AssetOverviewPage() {
         {
             title: t('assets.source', null, '来源'),
             dataIndex: 'source',
-            width: 120,
-            render: value => <TooltipText text={value} max={14} />
+            width: 150,
+            render: value => <TooltipText text={sourceLabel(value)} max={22} />
         },
         {
             title: t('assets.riskLevel', null, '风险等级'),
@@ -161,13 +157,13 @@ export default function AssetOverviewPage() {
         <div className="asset-overview-page">
             <PageHeader
                 title={t('assets.overviewTitle', null, '资产概览')}
-                description="汇总资产规模、服务类型、扫描覆盖与最近发现情况。"
+                description={t('assets.overviewNote')}
                 extra={(
                     <Space>
                         <RadioGroup
                             type="button"
                             value={days}
-                            options={PERIODS}
+                            options={[7, 30, 90].map(value => ({ value, label: t('assets.intervals', { days: value }) }))}
                             onChange={event => setDays(Number(event.target.value) || 30)}
                         />
                         <Button icon={<IconRefresh />} onClick={() => { statsRes.reload(); recentRes.reload(); }}>
@@ -176,6 +172,11 @@ export default function AssetOverviewPage() {
                         <Button icon={<IconArrowRight />} onClick={() => navigate('/asset-library')}>
                             {t('assets.viewLibrary', null, '查看资产库')}
                         </Button>
+                        {canASM && (
+                            <Button icon={<IconBolt />} onClick={() => navigate('/asm-scan')}>
+                                {t('nav.asmScan', null, 'ASM 扫描')}
+                            </Button>
+                        )}
                         {canCollect && (
                             <Button theme="solid" type="primary" icon={<IconSearch />} onClick={() => navigate('/info-collect')}>
                                 {t('nav.infoCollect', null, '信息收集')}
@@ -251,12 +252,12 @@ export default function AssetOverviewPage() {
                 </SectionCard>
                 <SectionCard
                     className="asset-overview-card"
-                    title="观察覆盖"
-                    description="有成功回执的测评观察，或带成功工具回执的已确认项目事实。同一资产只计一次，不替代上面的扫描覆盖。"
+                    title={t('assets.observations')}
+                    description={t('assets.observationHint')}
                     extra={<Text type="tertiary" size="small">{`${stats.observation?.observed || 0} / ${stats.observation?.total || stats.total || 0}`}</Text>}
                 >
                     <div className="asset-overview-coverage">
-                        <Text type="tertiary" size="small">已有观察证据</Text>
+                        <Text type="tertiary" size="small">{t('assets.hasObservations')}</Text>
                         <Progress
                             percent={Number(stats.observation?.rate || 0)}
                             format={percent => `${percent}%`}
@@ -267,7 +268,7 @@ export default function AssetOverviewPage() {
 
             {canRead && (<SectionCard
                 title={t('assets.recentAssets', null, '最近资产')}
-                description="按最近发现时间排列的前 10 条资产。"
+                description={t('assets.recentNote')}
                 extra={(
                     <Button theme="borderless" onClick={() => navigate('/asset-library')}>
                         {t('assets.viewLibrary', null, '查看资产库')}

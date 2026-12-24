@@ -23,7 +23,10 @@ import (
 	"time"
 
 	"cyberstrike-ai/internal/agentruntime"
+	"cyberstrike-ai/internal/authctx"
 	"cyberstrike-ai/internal/mcp"
+	"cyberstrike-ai/internal/project"
+	"cyberstrike-ai/internal/sandbox"
 	"cyberstrike-ai/internal/security"
 	"cyberstrike-ai/internal/skillpackage"
 	"cyberstrike-ai/internal/tooloutput"
@@ -154,13 +157,52 @@ func (r *piRun) executePiLocal(ctx context.Context, call agentruntime.ToolCall) 
 		body, _ := json.Marshal(view)
 		return agentruntime.ToolResult{Content: string(body)}, nil
 	}
+	root := ""
+	if sb := sandbox.Default(); sb.Enabled() {
+		p, _ := authctx.PrincipalFromContext(ctx)
+		var err error
+		root, err = sb.Workspace(p.UserID, r.conversationID)
+		if err != nil {
+			return agentruntime.ToolResult{}, err
+		}
+	}
+	if call.Native {
+		result, err := agentruntime.ExecuteNative(ctx, call, func(opCtx context.Context, operation agentruntime.ToolCall) (agentruntime.ToolResult, error) {
+			return r.executePiLocal(opCtx, operation)
+		})
+		if result.ExecutionID == "" {
+			executionErr := err
+			if executionErr == nil && result.IsError {
+				executionErr = fmt.Errorf("native tool failed: %s", result.Content)
+			}
+			result.ExecutionID = r.ag.FinishLocalToolExecution(ctx, "", call.Name, call.Arguments, result.Content, executionErr)
+		}
+		return result, err
+	}
 	path := arg("path")
+	if path == "" && call.Name != "execute" && root != "" {
+		path = root
+	}
+	confinedRoot := root
 	if path != "" {
 		var err error
+		if root != "" {
+			readOnly := call.Name == "read_file" || call.Name == "ls" || call.Name == "glob" || call.Name == "grep"
+			confinedRoot, path, err = r.confineSandboxToolPath(root, path, readOnly)
+			if err != nil {
+				return agentruntime.ToolResult{}, err
+			}
+		}
 		path, err = filepath.Abs(path)
 		if err != nil {
 			return agentruntime.ToolResult{}, err
 		}
+	}
+	if op, _ := call.Arguments["_pi_operation"].(string); op != "" {
+		if call.Name == "grep" && op == "grep" {
+			return r.executeNativeGrep(ctx, call, path, confinedRoot)
+		}
+		return r.nativeFileOperation(ctx, call, path, confinedRoot, op)
 	}
 	result := agentruntime.ToolResult{}
 	switch call.Name {
@@ -168,7 +210,16 @@ func (r *piRun) executePiLocal(ctx context.Context, call agentruntime.ToolCall) 
 		if arg("command") == "" {
 			return result, fmt.Errorf("command is required")
 		}
+		if err := project.EvaluateProjectScope(r.db, ctx, r.projectID, r.conversationID, "execute", call.Arguments); err != nil {
+			return result, err
+		}
 		timeout := time.Duration(agentToolTimeoutMinutes(r.cfg)) * time.Minute
+		if requested, ok := call.Arguments["timeout"].(float64); ok && requested > 0 {
+			d := time.Duration(requested * float64(time.Second))
+			if timeout <= 0 || d < timeout {
+				timeout = d
+			}
+		}
 		execCtx, cancel := context.WithCancel(ctx)
 		if timeout > 0 {
 			cancel()
@@ -182,6 +233,9 @@ func (r *piRun) executePiLocal(ctx context.Context, call agentruntime.ToolCall) 
 		}
 		cmd := exec.CommandContext(execCtx, "/bin/sh", "-c", arg("command"))
 		cmd.Dir = arg("cwd")
+		if root != "" && cmd.Dir == "" {
+			cmd.Dir = root
+		}
 		security.ConfigureShellCmdForAgentExecute(cmd)
 		output := &piBoundedOutput{}
 		output.lastWrite.Store(time.Now().UnixNano())
@@ -232,6 +286,13 @@ func (r *piRun) executePiLocal(ctx context.Context, call agentruntime.ToolCall) 
 		session, err := security.StartShellSessionContext(execCtx, cmd)
 		if err == nil {
 			err = session.Wait()
+		}
+		result.StructuredContent = map[string]any{"exit_code": 0}
+		if err != nil {
+			result.StructuredContent["exit_code"] = 1
+			if cmd.ProcessState != nil {
+				result.StructuredContent["exit_code"] = cmd.ProcessState.ExitCode()
+			}
 		}
 		result.Content = output.String()
 		result.IsError = err != nil

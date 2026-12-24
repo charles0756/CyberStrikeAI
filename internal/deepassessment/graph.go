@@ -61,7 +61,13 @@ func stepNode(id string) string { return "step:" + id }
 // This projection commits in the same transaction as its business state. Source
 // observations and Pi summaries have independent immutable IDs and remain queryable.
 func syncGraph(tx *sql.Tx, t *Task, step, kind, message string, eventID int64) error {
-	if err := graphNode(tx, t.ID, Node{ID: "goal", Kind: "goal", State: t.Status, Title: t.Name, Body: t.Objective + "\nScope: " + t.Scope + "\nAcceptance: " + t.Criteria, Round: t.Rounds}); err != nil {
+	// Unconfigured tasks historically used English field headings.
+	labels := graphLabelsFor(t.Language)
+	if t.Language == "" {
+		labels = graphLabelsFor(LanguageEnglish)
+	}
+	goalBody := t.Objective + "\n" + labels.scope + ": " + t.Scope + "\n" + labels.acceptance + ": " + t.Criteria
+	if err := graphNode(tx, t.ID, Node{ID: "goal", Kind: "goal", State: t.Status, Title: t.Name, Body: goalBody, Round: t.Rounds}); err != nil {
 		return err
 	}
 	for i, g := range t.Guidance {
@@ -81,10 +87,15 @@ func syncGraph(tx *sql.Tx, t *Task, step, kind, message string, eventID int64) e
 				return err
 			}
 		}
-		if err := graphNode(tx, t.ID, Node{ID: stepNode(st.ID), StepID: st.ID, Kind: "step", State: st.Status, Title: st.Title, Body: st.Summary + "\n\nInstruction: " + st.Instruction, Source: source, Round: t.Rounds}); err != nil {
+		if err := graphNode(tx, t.ID, Node{ID: stepNode(st.ID), StepID: st.ID, Kind: "step", State: st.Status, Title: st.Title, Body: st.Summary + "\n\n" + labels.instruction + ": " + st.Instruction, Source: source, Round: t.Rounds}); err != nil {
 			return err
 		}
 		parents := st.DependsOn
+		if st.Status == "pending" {
+			if _, err := tx.Exec(`DELETE FROM deep_assessment_edges WHERE task_id=? AND target_id=? AND relation IN ('depends_on','plans')`, t.ID, stepNode(st.ID)); err != nil {
+				return err
+			}
+		}
 		if len(parents) == 0 {
 			if err := graphEdge(tx, t.ID, "goal", stepNode(st.ID), "plans"); err != nil {
 				return err
@@ -290,7 +301,7 @@ func (s *Store) PrepareGraph(id string) error {
 		sum := sha256.Sum256([]byte("branch-v2\x00" + strings.Join(ids, "\x00")))
 		digest := fmt.Sprintf("digest:%x", sum[:12])
 		src, _ := json.Marshal(map[string]any{"archive_version": 2, "members": ids, "member_count": len(ids), "provenance": "connected-branch reference index; original records and Pi summaries retained"})
-		if err = graphNode(tx, id, Node{ID: digest, Kind: "digest", State: "folded", Title: fmt.Sprintf("历史分支 · %d", len(ids)), Body: summary.String(), Source: src, Round: task.Rounds}); err != nil {
+		if err = graphNode(tx, id, Node{ID: digest, Kind: "digest", State: "folded", Title: fmt.Sprintf(graphLabelsFor(task.Language).digestTitle, len(ids)), Body: summary.String(), Source: src, Round: task.Rounds}); err != nil {
 			return err
 		}
 		if err = graphEdge(tx, id, "goal", digest, "archives"); err != nil {
@@ -393,6 +404,13 @@ func (s *Store) Node(id, nodeID string, offset int) (map[string]any, error) {
 		return nil, err
 	}
 	n.Source = json.RawMessage(src)
+	if n.Kind == "digest" {
+		language, err := s.graphLanguage(id)
+		if err != nil {
+			return nil, err
+		}
+		n.renderDigestTitle(graphLabelsFor(language), 0)
+	}
 	var size int
 	if err = s.DB.QueryRow(`SELECT length(body) FROM deep_assessment_nodes WHERE task_id=? AND id=?`, id, nodeID).Scan(&size); err != nil {
 		return nil, err
@@ -427,7 +445,7 @@ func (s *Store) SavePiSummary(task, step, sessionFile, entryID, summary string) 
 	if err = syncGraph(tx, &t, "", "", "", 0); err != nil {
 		return err
 	}
-	if err = graphNode(tx, task, Node{ID: id, StepID: step, Kind: "memory", State: "summary", Title: "Pi 会话压缩摘要", Body: summary, Source: source, Round: t.Rounds}); err != nil {
+	if err = graphNode(tx, task, Node{ID: id, StepID: step, Kind: "memory", State: "summary", Title: graphLabelsFor(t.Language).memoryTitle, Body: summary, Source: source, Round: t.Rounds}); err != nil {
 		return err
 	}
 	parent := "goal"
@@ -459,7 +477,13 @@ func (s *Store) SearchNodes(task, query, step string, offset int) ([]Node, error
 		n.Source = json.RawMessage(src)
 		out = append(out, n)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.renderArchiveTitles(task, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 func (s *Store) ValidateSources(task string, steps []Step) error {
 	for _, st := range steps {

@@ -71,7 +71,13 @@ func (h *AgentHandler) prepareMultiAgentSession(req *ChatRequest, c *gin.Context
 		return nil, fmt.Errorf("无权访问该 WebShell 连接")
 	}
 	createdNew := false
+	var profilePersist *string
 	if conversationID == "" {
+		persist, profileErr := h.applyChatAgentProfile(req, "", projectID, source)
+		if profileErr != nil {
+			return nil, profileErr
+		}
+		profilePersist = persist
 		title := safeTruncateString(req.Message, 50)
 		var conv *database.Conversation
 		var err error
@@ -113,6 +119,11 @@ func (h *AgentHandler) prepareMultiAgentSession(req *ChatRequest, c *gin.Context
 		if hasSession {
 			_ = h.db.SetResourceOwner("conversation", conversationID, session.UserID)
 			_ = h.db.AssignResourceToUser(session.UserID, "conversation", conversationID)
+			if projectID != "" && session.Permissions["asset:write"] {
+				_, _ = h.db.SyncProjectPrecipitatedAssets(projectID, session.UserID, session.ScopeFor("asset:write") == database.RBACScopeAll)
+			}
+		} else if projectID != "" {
+			_, _ = h.db.SyncProjectPrecipitatedAssets(projectID, "", true)
 		}
 	} else {
 		if exists, err := h.db.ConversationExists(conversationID); err != nil || !exists {
@@ -121,6 +132,14 @@ func (h *AgentHandler) prepareMultiAgentSession(req *ChatRequest, c *gin.Context
 		if !canAccess("conversation", conversationID) {
 			return nil, fmt.Errorf("无权访问该对话")
 		}
+		if archived, archErr := h.db.IsConversationArchived(conversationID); archErr == nil && archived {
+			return nil, fmt.Errorf("对话已归档，请先恢复对话后再继续发送消息")
+		}
+		persist, profileErr := h.applyChatAgentProfile(req, conversationID, projectID, source)
+		if profileErr != nil {
+			return nil, profileErr
+		}
+		profilePersist = persist
 	}
 	if h.tasks != nil && h.tasks.GetTask(conversationID) != nil {
 		return nil, ErrTaskAlreadyRunning
@@ -130,6 +149,11 @@ func (h *AgentHandler) prepareMultiAgentSession(req *ChatRequest, c *gin.Context
 	}
 	if err := h.db.SetConversationAgentMode(conversationID, chatRequestAgentMode(req, source)); err != nil {
 		h.logger.Warn("更新对话模式失败", zap.String("conversationId", conversationID), zap.String("source", source), zap.String("orchestration", req.Orchestration), zap.Error(err))
+	}
+	if profilePersist != nil {
+		if err := h.db.SetConversationAgentProfile(conversationID, *profilePersist); err != nil {
+			h.logger.Warn("更新对话编排配置失败", zap.String("conversationId", conversationID), zap.String("agentProfile", *profilePersist), zap.Error(err))
+		}
 	}
 
 	agentHistoryMessages, err := h.loadHistoryFromAgentTrace(conversationID)
@@ -176,12 +200,14 @@ func (h *AgentHandler) prepareMultiAgentSession(req *ChatRequest, c *gin.Context
 			builtin.ToolListVulnerabilities,
 			builtin.ToolGetVulnerability,
 			builtin.ToolUpdateVulnerabilityStatus,
+			builtin.ToolGetProjectScope,
 			builtin.ToolUpsertProjectFact,
 			builtin.ToolGetProjectFact,
 			builtin.ToolListProjectFacts,
 			builtin.ToolSearchProjectFacts,
 			builtin.ToolDeprecateProjectFact,
 			builtin.ToolRestoreProjectFact,
+			builtin.ToolProjectCredentials,
 			builtin.ToolListKnowledgeRiskTypes,
 			builtin.ToolSearchKnowledgeBase,
 		}
@@ -201,7 +227,13 @@ func (h *AgentHandler) prepareMultiAgentSession(req *ChatRequest, c *gin.Context
 	if retest != nil && len(roleTools) > 0 {
 		// Retesting requires these tools even when the inherited role has an
 		// older tool allowlist. MCP still enforces user and finding permissions.
-		roleTools = append(append([]string(nil), roleTools...), builtin.ToolGetVulnerability, builtin.ToolUpdateVulnerabilityStatus)
+		roleTools = append(append([]string(nil), roleTools...),
+			builtin.ToolGetVulnerability,
+			builtin.ToolUpdateVulnerabilityStatus,
+			builtin.ToolHTTPRequest,
+			builtin.ToolReadHTTPEvidence,
+			builtin.ToolBindHTTPEvidence,
+		)
 	}
 
 	finalMessage, resolveErr = h.db.ResolveConversationPlaceholders(conversationID, finalMessage)

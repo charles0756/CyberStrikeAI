@@ -894,13 +894,14 @@ func (h *OpenAPIHandler) GetOpenAPISpec(c *gin.Context) {
 				},
 				"VisionConfig": map[string]interface{}{
 					"type":        "object",
-					"description": "视觉分析（analyze_image MCP 工具）；enabled 且 model 非空时注册工具",
+					"description": "视觉分析（analyze_image MCP 工具）；enabled 且有效模型名非空（可由所选通道继承）时注册工具",
 					"properties": map[string]interface{}{
 						"enabled":                     map[string]interface{}{"type": "boolean", "description": "是否启用 analyze_image"},
-						"model":                       map[string]interface{}{"type": "string", "description": "视觉模型名（必填）", "example": "qwen-vl-max"},
-						"api_key":                     map[string]interface{}{"type": "string", "description": "API Key；留空复用 openai.api_key"},
-						"base_url":                    map[string]interface{}{"type": "string", "description": "Base URL；留空复用 openai.base_url"},
-						"provider":                    map[string]interface{}{"type": "string", "description": "提供商；留空复用 openai.provider"},
+						"channel_id":                  map[string]interface{}{"type": "string", "description": "复用的 AI 通道 ID（ai.channels）；留空跟随默认通道"},
+						"model":                       map[string]interface{}{"type": "string", "description": "视觉模型名；留空复用所选通道的 model", "example": "qwen-vl-max"},
+						"api_key":                     map[string]interface{}{"type": "string", "description": "API Key；留空复用所选通道 api_key"},
+						"base_url":                    map[string]interface{}{"type": "string", "description": "Base URL；留空复用所选通道 base_url"},
+						"provider":                    map[string]interface{}{"type": "string", "description": "提供商；留空复用所选通道 provider"},
 						"timeout_seconds":             map[string]interface{}{"type": "integer", "description": "VL 调用超时（秒）"},
 						"max_image_bytes":             map[string]interface{}{"type": "integer", "description": "原始文件大小上限（字节）"},
 						"max_dimension":               map[string]interface{}{"type": "integer", "description": "长边缩放像素"},
@@ -1353,6 +1354,17 @@ func (h *OpenAPIHandler) GetOpenAPISpec(c *gin.Context) {
 								"enum": []string{"updated_at", "created_at"},
 							},
 						},
+						{
+							"name":        "archived",
+							"in":          "query",
+							"required":    false,
+							"description": "归档状态筛选：false/active（默认，仅活跃对话）、true/archived（仅已归档）、all（全部）",
+							"schema": map[string]interface{}{
+								"type":    "string",
+								"default": "false",
+								"enum":    []string{"false", "true", "active", "archived", "all"},
+							},
+						},
 					},
 					"responses": map[string]interface{}{
 						"200": map[string]interface{}{
@@ -1685,6 +1697,10 @@ func (h *OpenAPIHandler) GetOpenAPISpec(c *gin.Context) {
 											"type":        "string",
 											"description": "Agent 预置编排：deep | plan_execute | supervisor；缺省 deep",
 											"enum":        []string{"deep", "plan_execute", "supervisor"},
+										},
+										"agentProfile": map[string]interface{}{
+											"type":        "string",
+											"description": "编排配置（主代理 ID，见 GET /api/multi-agent/profiles）。省略时沿用对话已保存的选择；空字符串表示使用项目默认或该模式的默认主代理。指定后其编排模式覆盖 orchestration，且只能委派其子代理白名单中的子代理。",
 										},
 									},
 									"required": []string{"message"},
@@ -2339,7 +2355,14 @@ func (h *OpenAPIHandler) GetOpenAPISpec(c *gin.Context) {
 					"parameters": []map[string]interface{}{
 						{"name": "id", "in": "path", "required": true, "schema": map[string]interface{}{"type": "string"}},
 					},
-					"responses": map[string]interface{}{"200": map[string]interface{}{"description": "删除成功"}},
+					"description": "永久删除项目及其对话、漏洞、深度测评、项目数据和服务器工作目录。",
+					"responses": map[string]interface{}{
+						"200": map[string]interface{}{"description": "项目及文件已删除"},
+						"202": map[string]interface{}{"description": "项目已删除，服务器将重试文件清理"},
+						"403": map[string]interface{}{"description": "无权删除该项目或其关联的其他用户资源"},
+						"404": map[string]interface{}{"description": "项目不存在"},
+						"409": map[string]interface{}{"description": "项目仍有运行中的任务"},
+					},
 				},
 			},
 			"/api/projects/{id}/lessons": map[string]interface{}{
@@ -2476,6 +2499,116 @@ func (h *OpenAPIHandler) GetOpenAPISpec(c *gin.Context) {
 						{"name": "conversationId", "in": "path", "required": true, "schema": map[string]interface{}{"type": "string"}},
 					},
 					"responses": map[string]interface{}{"200": map[string]interface{}{"description": "沉淀结果（facts/edges/graph）"}},
+				},
+			},
+			"/api/conversations/{id}/archive": map[string]interface{}{
+				"put": map[string]interface{}{
+					"tags":        []string{"对话管理"},
+					"summary":     "归档或恢复对话",
+					"description": "软归档或恢复指定对话，隐藏列表噪音的同时完整保留消息、执行回执与项目证据关联",
+					"operationId": "setConversationArchived",
+					"parameters": []map[string]interface{}{
+						{"name": "id", "in": "path", "required": true, "schema": map[string]interface{}{"type": "string"}},
+					},
+					"requestBody": map[string]interface{}{
+						"required": true,
+						"content": map[string]interface{}{
+							"application/json": map[string]interface{}{
+								"schema": map[string]interface{}{
+									"type":     "object",
+									"required": []string{"archived"},
+									"properties": map[string]interface{}{
+										"archived": map[string]interface{}{"type": "boolean"},
+									},
+								},
+							},
+						},
+					},
+					"responses": map[string]interface{}{
+						"200": map[string]interface{}{"description": "更新成功"},
+						"400": map[string]interface{}{"description": "请求参数错误"},
+						"404": map[string]interface{}{"description": "对话不存在"},
+						"409": map[string]interface{}{"description": "对话正在执行中"},
+					},
+				},
+			},
+			"/api/conversations/batch-archive": map[string]interface{}{
+				"post": map[string]interface{}{
+					"tags":        []string{"对话管理"},
+					"summary":     "批量归档、恢复或总结入账并归档对话",
+					"description": "支持批量归档/恢复对话，以及可选调用当前配置模型提炼非漏洞认知与已测路线至项目账本后归档",
+					"operationId": "batchArchiveConversations",
+					"requestBody": map[string]interface{}{
+						"required": true,
+						"content": map[string]interface{}{
+							"application/json": map[string]interface{}{
+								"schema": map[string]interface{}{
+									"type":     "object",
+									"required": []string{"ids"},
+									"properties": map[string]interface{}{
+										"ids":         map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+										"archived":    map[string]interface{}{"type": "boolean", "default": true},
+										"summarize":   map[string]interface{}{"type": "boolean", "default": false},
+										"projectId":   map[string]interface{}{"type": "string"},
+										"aiChannelId": map[string]interface{}{"type": "string"},
+									},
+								},
+							},
+						},
+					},
+					"responses": map[string]interface{}{
+						"200": map[string]interface{}{"description": "批量操作完成"},
+						"400": map[string]interface{}{"description": "请求参数错误"},
+					},
+				},
+			},
+			"/api/conversations/{id}/archive-ledger/preview": map[string]interface{}{
+				"post": map[string]interface{}{
+					"tags":        []string{"对话管理"},
+					"summary":     "预览对话提炼至项目账本的候选条目",
+					"description": "调用当前配置模型提炼会话中的环境/资产侧写、认证特征与已排除阴性路线，返回待确认账本条目预览（不写库）",
+					"operationId": "previewConversationArchiveLedger",
+					"parameters": []map[string]interface{}{
+						{"name": "id", "in": "path", "required": true, "schema": map[string]interface{}{"type": "string"}},
+					},
+					"responses": map[string]interface{}{
+						"200": map[string]interface{}{"description": "提炼预览结果"},
+						"400": map[string]interface{}{"description": "请求参数错误"},
+						"403": map[string]interface{}{"description": "缺少对话读取或目标项目写入权限"},
+					},
+				},
+			},
+			"/api/conversations/{id}/archive-ledger/commit": map[string]interface{}{
+				"post": map[string]interface{}{
+					"tags":        []string{"对话管理"},
+					"summary":     "提交项目账本条目并可选归档对话",
+					"description": "将审核确认（或自动提炼）的账本条目写入项目事实黑板与资产关联记录，并可选归档来源对话",
+					"operationId": "commitConversationArchiveLedger",
+					"parameters": []map[string]interface{}{
+						{"name": "id", "in": "path", "required": true, "schema": map[string]interface{}{"type": "string"}},
+					},
+					"responses": map[string]interface{}{
+						"200": map[string]interface{}{"description": "账本写入与归档结果"},
+						"400": map[string]interface{}{"description": "请求参数错误"},
+						"403": map[string]interface{}{"description": "缺少目标项目写入权限"},
+						"409": map[string]interface{}{"description": "对话正在执行中"},
+					},
+				},
+			},
+			"/api/deep-assessments/{id}/sync-ledger": map[string]interface{}{
+				"post": map[string]interface{}{
+					"tags":        []string{"任务管理"},
+					"summary":     "同步深度测评覆盖账本并归档步骤会话",
+					"description": "将深度测评已排除/未发现的覆盖账本记录与已关闭假设汇总沉淀至项目 test/* 账本事实，并归档已完成的步骤执行会话",
+					"operationId": "syncDeepAssessmentProjectLedger",
+					"parameters": []map[string]interface{}{
+						{"name": "id", "in": "path", "required": true, "schema": map[string]interface{}{"type": "string"}},
+					},
+					"responses": map[string]interface{}{
+						"200": map[string]interface{}{"description": "同步与归档结果"},
+						"403": map[string]interface{}{"description": "权限不足"},
+						"409": map[string]interface{}{"description": "测评仍在运行或存在待核对步骤"},
+					},
 				},
 			},
 			"/api/vulnerabilities": map[string]interface{}{
@@ -5043,8 +5176,8 @@ func (h *OpenAPIHandler) GetOpenAPISpec(c *gin.Context) {
 			"/api/config/test-vision": map[string]interface{}{
 				"post": map[string]interface{}{
 					"tags":        []string{"配置管理"},
-					"summary":     "测试视觉模型连接",
-					"description": "测试 Vision 模型 API 是否可用。vision.api_key/base_url 留空时可传 openai 段作回退。",
+					"summary":     "测试视觉模型连接与识图能力",
+					"description": "发送合成验证码测试图片验证 Vision 模型是否可用且具备图片识别能力。支持通过 vision.channel_id 复用任意已配置 AI 通道。",
 					"operationId": "testVision",
 					"requestBody": map[string]interface{}{
 						"required": true,
@@ -5054,10 +5187,11 @@ func (h *OpenAPIHandler) GetOpenAPISpec(c *gin.Context) {
 									"type":     "object",
 									"required": []string{"vision"},
 									"properties": map[string]interface{}{
-										"vision": map[string]interface{}{"$ref": "#/components/schemas/VisionConfig"},
+										"channel_id": map[string]interface{}{"type": "string", "description": "回退使用的 AI 通道 ID（可选）"},
+										"vision":     map[string]interface{}{"$ref": "#/components/schemas/VisionConfig"},
 										"openai": map[string]interface{}{
 											"type":        "object",
-											"description": "主 LLM 配置（vision 字段留空时用于 API Key/Base URL 回退）",
+											"description": "可选回退 LLM 配置（vision 未显式覆盖时可回退）",
 										},
 									},
 								},
@@ -6153,6 +6287,44 @@ func (h *OpenAPIHandler) GetOpenAPISpec(c *gin.Context) {
 			},
 
 			// ==================== 多代理Markdown ====================
+			"/api/multi-agent/profiles": map[string]interface{}{
+				"get": map[string]interface{}{
+					"tags":        []string{"多代理Markdown"},
+					"summary":     "列出编排配置",
+					"description": "列出 agents 目录中的全部主代理（编排配置），供对话、项目默认、批量队列与工作流 agent 节点（agent_profile）选择。",
+					"operationId": "listAgentProfiles",
+					"responses": map[string]interface{}{
+						"200": map[string]interface{}{
+							"description": "获取成功",
+							"content": map[string]interface{}{
+								"application/json": map[string]interface{}{
+									"schema": map[string]interface{}{
+										"type": "object",
+										"properties": map[string]interface{}{
+											"profiles": map[string]interface{}{
+												"type": "array",
+												"items": map[string]interface{}{
+													"type": "object",
+													"properties": map[string]interface{}{
+														"id":          map[string]interface{}{"type": "string", "description": "编排配置 ID"},
+														"name":        map[string]interface{}{"type": "string"},
+														"description": map[string]interface{}{"type": "string"},
+														"mode":        map[string]interface{}{"type": "string", "enum": []string{"deep", "plan_execute", "supervisor"}},
+														"subagents":   map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "子代理白名单；空表示全部"},
+														"is_default":  map[string]interface{}{"type": "boolean", "description": "是否为该模式的默认主代理"},
+														"filename":    map[string]interface{}{"type": "string"},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+						"401": map[string]interface{}{"description": "未授权"},
+					},
+				},
+			},
 			"/api/multi-agent/markdown-agents": map[string]interface{}{
 				"get": map[string]interface{}{
 					"tags":        []string{"多代理Markdown"},
@@ -6178,6 +6350,11 @@ func (h *OpenAPIHandler) GetOpenAPISpec(c *gin.Context) {
 														"description":     map[string]interface{}{"type": "string", "description": "代理描述"},
 														"is_orchestrator": map[string]interface{}{"type": "boolean", "description": "是否为编排器"},
 														"kind":            map[string]interface{}{"type": "string", "description": "编排类型"},
+														"mode":            map[string]interface{}{"type": "string", "description": "主代理编排模式：deep | plan_execute | supervisor"},
+														"subagents":       map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "主代理允许委派的子代理 ID；空表示全部"},
+														"default":         map[string]interface{}{"type": "boolean", "description": "文件中是否声明为该模式的默认主代理"},
+														"is_default":      map[string]interface{}{"type": "boolean", "description": "解析后是否为该模式实际使用的默认主代理"},
+														"error":           map[string]interface{}{"type": "string", "description": "非空表示该文件未被加载"},
 													},
 												},
 											},
@@ -6756,6 +6933,33 @@ func (h *OpenAPIHandler) GetOpenAPISpec(c *gin.Context) {
 						"401": map[string]interface{}{
 							"description": "未授权",
 						},
+					},
+				},
+			},
+			"/api/system/update/rollback/job": map[string]interface{}{
+				"post": map[string]interface{}{
+					"tags":        []string{"系统更新"},
+					"summary":     "回滚到用户确认的上一版本",
+					"operationId": "startRollbackJob",
+					"requestBody": map[string]interface{}{
+						"required": true,
+						"content": map[string]interface{}{
+							"application/json": map[string]interface{}{
+								"schema": map[string]interface{}{
+									"type":     "object",
+									"required": []string{"targetCommit"},
+									"properties": map[string]interface{}{
+										"targetCommit": map[string]interface{}{"type": "string", "description": "设置页确认的完整 rollbackTo 提交，任务执行时重新核对。"},
+										"restart":      map[string]interface{}{"type": "boolean", "description": "回滚后需要时自动重启，要求 targetCommit 和 canRestart。"},
+									},
+								},
+							},
+						},
+					},
+					"responses": map[string]interface{}{
+						"202": map[string]interface{}{"description": "任务已受理，返回 job_id，可通过 GET /api/system/update/job 查询进度和结果"},
+						"400": map[string]interface{}{"description": "回滚目标无效或启动方式不支持自动重启"},
+						"409": map[string]interface{}{"description": "已有任务在运行或当前为容器部署"},
 					},
 				},
 			},

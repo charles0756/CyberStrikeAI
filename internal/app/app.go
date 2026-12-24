@@ -17,8 +17,10 @@ import (
 
 	"cyberstrike-ai/internal/agent"
 	"cyberstrike-ai/internal/agentruntime"
+	"cyberstrike-ai/internal/asm"
 	"cyberstrike-ai/internal/audit"
 	"cyberstrike-ai/internal/authctx"
+	"cyberstrike-ai/internal/backup"
 	"cyberstrike-ai/internal/c2"
 	"cyberstrike-ai/internal/config"
 	"cyberstrike-ai/internal/database"
@@ -30,6 +32,7 @@ import (
 	"cyberstrike-ai/internal/mcp/builtin"
 	"cyberstrike-ai/internal/monitor"
 	"cyberstrike-ai/internal/pluginhub"
+	"cyberstrike-ai/internal/sandbox"
 
 	"cyberstrike-ai/internal/robot"
 	"cyberstrike-ai/internal/security"
@@ -45,41 +48,42 @@ import (
 
 // App 应用
 type App struct {
-	shutdownOnce       sync.Once
-	config             *config.Config
-	configDir          string
-	logger             *logger.Logger
-	router             *gin.Engine
-	mcpServer          *mcp.Server
-	externalMCPMgr     *mcp.ExternalMCPManager
-	agent              *agent.Agent
-	executor           *security.Executor
-	db                 *database.DB
-	knowledgeDB        *database.DB // 知识库数据库连接（如果使用独立数据库）
-	auth               *security.AuthManager
-	knowledgeManager   *knowledge.Manager        // 知识库管理器（用于动态初始化）
-	knowledgeRetriever *knowledge.Retriever      // 知识库检索器（用于动态初始化）
-	knowledgeIndexer   *knowledge.Indexer        // 知识库索引器（用于动态初始化）
-	knowledgeHandler   *handler.KnowledgeHandler // 知识库处理器（用于动态初始化）
-	agentHandler       *handler.AgentHandler     // Agent处理器（用于更新知识库管理器）
-	robotHandler       *handler.RobotHandler     // 机器人处理器（钉钉/飞书/企业微信等）
-	robotMu            sync.Mutex                // 保护机器人长连接的 cancel
-	dingCancel         context.CancelFunc        // 钉钉 Stream 取消函数，用于配置变更时重启
-	larkCancel         context.CancelFunc        // 飞书长连接取消函数，用于配置变更时重启
-	wechatCancel       context.CancelFunc        // 微信 iLink 长轮询取消函数
-	telegramCancel     context.CancelFunc        // Telegram 长轮询取消函数
-	slackCancel        context.CancelFunc        // Slack Socket Mode 取消函数
-	discordCancel      context.CancelFunc        // Discord Gateway 取消函数
-	qqCancel           context.CancelFunc        // QQ WebSocket 取消函数
-	alertCancel        context.CancelFunc        // 漏洞提醒持久化投递 worker
-	c2Manager          *c2.Manager               // C2 管理器（未启用 C2 时为 nil）
-	c2Watchdog         *c2.SessionWatchdog       // C2 会话看门狗
-	c2WatchdogCancel   context.CancelFunc        // 看门狗取消函数
-	c2Handler          *handler.C2Handler        // C2 REST（与 Manager 生命周期同步）
-	storageHandler     *handler.StorageHandler   // 运行空间占用统计与垃圾清理
-	auditSvc           *audit.Service
-	pluginHub          *pluginhub.Manager
-	instanceUnlock     func()
+	shutdownOnce        sync.Once
+	config              *config.Config
+	configDir           string
+	logger              *logger.Logger
+	router              *gin.Engine
+	mcpServer           *mcp.Server
+	externalMCPMgr      *mcp.ExternalMCPManager
+	agent               *agent.Agent
+	executor            *security.Executor
+	db                  *database.DB
+	knowledgeDB         *database.DB // 知识库数据库连接（如果使用独立数据库）
+	auth                *security.AuthManager
+	knowledgeManager    *knowledge.Manager        // 知识库管理器（用于动态初始化）
+	knowledgeRetriever  *knowledge.Retriever      // 知识库检索器（用于动态初始化）
+	knowledgeIndexer    *knowledge.Indexer        // 知识库索引器（用于动态初始化）
+	knowledgeHandler    *handler.KnowledgeHandler // 知识库处理器（用于动态初始化）
+	agentHandler        *handler.AgentHandler     // Agent处理器（用于更新知识库管理器）
+	robotHandler        *handler.RobotHandler     // 机器人处理器（钉钉/飞书/企业微信等）
+	robotMu             sync.Mutex                // 保护机器人长连接的 cancel
+	dingCancel          context.CancelFunc        // 钉钉 Stream 取消函数，用于配置变更时重启
+	larkCancel          context.CancelFunc        // 飞书长连接取消函数，用于配置变更时重启
+	wechatCancel        context.CancelFunc        // 微信 iLink 长轮询取消函数
+	telegramCancel      context.CancelFunc        // Telegram 长轮询取消函数
+	slackCancel         context.CancelFunc        // Slack Socket Mode 取消函数
+	discordCancel       context.CancelFunc        // Discord Gateway 取消函数
+	qqCancel            context.CancelFunc        // QQ WebSocket 取消函数
+	alertCancel         context.CancelFunc        // 漏洞提醒持久化投递 worker
+	asmResultSyncCancel context.CancelFunc        // ASM 任务进度与结果同步 worker
+	c2Manager           *c2.Manager               // C2 管理器（未启用 C2 时为 nil）
+	c2Watchdog          *c2.SessionWatchdog       // C2 会话看门狗
+	c2WatchdogCancel    context.CancelFunc        // 看门狗取消函数
+	c2Handler           *handler.C2Handler        // C2 REST（与 Manager 生命周期同步）
+	storageHandler      *handler.StorageHandler   // 运行空间占用统计与垃圾清理
+	auditSvc            *audit.Service
+	pluginHub           *pluginhub.Manager
+	instanceUnlock      func()
 }
 
 // New 创建新应用
@@ -88,7 +92,7 @@ func New(cfg *config.Config, log *logger.Logger, configPath, updateActivation st
 		return nil, err
 	}
 	prepareCtx, cancelPrepare := context.WithTimeout(context.Background(), 5*time.Minute)
-	prepareErr := agentruntime.EnsurePiRuntime(prepareCtx, cfg.AgentRuntime.NodePath, cfg.AgentRuntime.WorkerPath)
+	prepareErr := agentruntime.EnsurePiRuntimeWithProxy(prepareCtx, cfg.AgentRuntime.NodePath, cfg.AgentRuntime.WorkerPath, cfg.Update.Proxy)
 	cancelPrepare()
 	if prepareErr != nil {
 		return nil, prepareErr
@@ -122,9 +126,16 @@ func New(cfg *config.Config, log *logger.Logger, configPath, updateActivation st
 		}
 	}()
 
+	if err := backup.RecoverInterrupted(cfg, configPath); err != nil {
+		return nil, fmt.Errorf("recover interrupted restore: %w", err)
+	}
 	db, err := database.NewDB(dbPath, log.Logger)
 	if err != nil {
 		return nil, fmt.Errorf("初始化数据库失败: %w", err)
+	}
+	asmService, err := asm.NewService(db, dbPath, log.Logger)
+	if err != nil {
+		return nil, fmt.Errorf("初始化 ASM 资源服务失败: %w", err)
 	}
 
 	// 认证管理器（数据库初始化后挂载 RBAC）
@@ -188,12 +199,14 @@ func New(cfg *config.Config, log *logger.Logger, configPath, updateActivation st
 	// 注册漏洞记录工具
 	registerVulnerabilityTools(mcpServer, db, log.Logger)
 	registerAssetTools(mcpServer, db, log.Logger)
+	registerProjectScopeTools(mcpServer, db, log.Logger)
 	registerProjectFactTools(mcpServer, db, cfg, log.Logger)
 	registerVisionTools(mcpServer, cfg, log.Logger)
+	registerASMTools(mcpServer, asmService, db, log.Logger)
 
 	// 创建外部MCP管理器（使用与内部MCP服务器相同的存储）
 	externalMCPMgr := mcp.NewExternalMCPManagerWithStorage(log.Logger, db)
-	externalMCPMgr.SetToolAuthorizer(externalMCPToolAuthorizer())
+	externalMCPMgr.SetToolAuthorizer(externalMCPToolAuthorizer(db))
 	externalMCPMgr.SetToolGuard(toolGuard)
 	externalMCPMgr.ConfigureToolWaitTimeoutSeconds(cfg.Agent.ToolWaitTimeoutSeconds)
 	externalMCPMgr.ConfigureToolResultMaxBytes(cfg.MultiAgent.Runtime.ReductionMaxLengthForTruncEffective())
@@ -411,9 +424,15 @@ func New(cfg *config.Config, log *logger.Logger, configPath, updateActivation st
 	// （见 handler.chatUploadsRootDirName 与 app/c2_lifecycle.go 的 c2.NewManager）。
 	chatUploadsRoot := "chat_uploads"
 	c2Root := filepath.Join("tmp", "c2")
+	workflowCheckpointsRoot := filepath.Join(filepath.Dir(dbPath), "workflow-checkpoints")
+	knowledgeCleanupPath := ""
+	if cfg.Knowledge.Enabled {
+		knowledgeCleanupPath = cfg.Database.KnowledgeDBPath
+	}
 	// 让 DeleteConversation 一并删除上传附件：其 chat_upload_artifacts 行已由
 	// ON DELETE CASCADE 清除，此前磁盘文件会永久残留。
 	db.SetChatUploadsDir(chatUploadsRoot)
+	db.SetProjectCleanupStores(knowledgeCleanupPath, c2Root, workflowCheckpointsRoot)
 	storageCleaner := storage.NewCleaner(storage.Options{
 		Config: cfg,
 		Paths: storage.Paths{
@@ -423,7 +442,7 @@ func New(cfg *config.Config, log *logger.Logger, configPath, updateActivation st
 			Plantask:             plantaskBase,
 			C2:                   c2Root,
 			ChatUploads:          chatUploadsRoot,
-			WorkflowCheckpoints:  filepath.Join(filepath.Dir(dbPath), "workflow-checkpoints"),
+			WorkflowCheckpoints:  workflowCheckpointsRoot,
 			DiagnosticLogs:       diagnosticLogDir,
 		},
 		Activity: db,
@@ -473,6 +492,8 @@ func New(cfg *config.Config, log *logger.Logger, configPath, updateActivation st
 	vulnerabilityHandler.SetTaskStateProvider(agentHandler)
 	assetHandler := handler.NewAssetHandler(db, log.Logger)
 	projectHandler := handler.NewProjectHandler(db, log.Logger)
+	projectHandler.SetDeletionRuntime(agentHandler)
+	projectHandler.SetAudit(auditSvc)
 	rbacHandler := handler.NewRBACHandler(db, log.Logger)
 	rbacHandler.SetAudit(auditSvc)
 	rbacHandler.SetAuthManager(authManager)
@@ -493,13 +514,21 @@ func New(cfg *config.Config, log *logger.Logger, configPath, updateActivation st
 	mcpServer.SetSurfaceIngest(agentHandler.IngestMCPSurface)
 	externalMCPMgr.SetSurfaceIngest(agentHandler.IngestMCPSurface)
 	configHandler.SetDB(db)
+	if err := configHandler.InitOperations(db); err != nil {
+		return nil, fmt.Errorf("initialize operations: %w", err)
+	}
 	configHandler.SetToolGuard(toolGuard)
 	configHandler.SetAudit(auditSvc)
 	agentHandler.SetHitlToolWhitelistSaver(configHandler)
 	agentHandler.SetHitlAuditStrategySaver(configHandler)
 	agentHandler.SetHitlDefaultReviewerSaver(configHandler)
 	externalMCPHandler := handler.NewExternalMCPHandler(externalMCPMgr, cfg, configPath, log.Logger)
+	externalMCPHandler.SetDB(db)
+	configHandler.SetExternalMCPManager(externalMCPMgr)
 	externalMCPHandler.SetAudit(auditSvc)
+	asmHandler := handler.NewASMHandler(asmService, log.Logger)
+	asmHandler.SetAudit(auditSvc)
+	asmHandler.SetAgentProvisioning(db, agentHandler)
 	roleHandler := handler.NewRoleHandler(cfg, configPath, log.Logger)
 	roleHandler.SetDB(db)
 	roleHandler.SetAudit(auditSvc)
@@ -520,12 +549,14 @@ func New(cfg *config.Config, log *logger.Logger, configPath, updateActivation st
 	}
 	c2Handler := handler.NewC2Handler(c2Manager, log.Logger)
 	c2Handler.SetAudit(auditSvc)
+	projectHandler.SetDeletionC2(c2Handler)
 
 	// 创建OpenAPI处理器
 	conversationHandler := handler.NewConversationHandler(db, log.Logger)
 	conversationHandler.SetAudit(auditSvc)
 	conversationHandler.SetTaskStopper(agentHandler)
 	conversationHandler.SetTaskStateProvider(agentHandler)
+	conversationHandler.SetLedgerSummarizer(agentHandler)
 	auditHandler := handler.NewAuditHandler(db, auditSvc, log.Logger)
 	robotHandler := handler.NewRobotHandler(cfg, db, agentHandler, log.Logger)
 	robotHandler.SetAudit(auditSvc)
@@ -571,10 +602,138 @@ func New(cfg *config.Config, log *logger.Logger, configPath, updateActivation st
 	app.alertCancel = alertCancel
 	go robotHandler.RunVulnerabilityAlertWorker(alertCtx)
 
+	asmWorkerCtx, asmWorkerCancel := context.WithCancel(context.Background())
+	app.asmResultSyncCancel = asmWorkerCancel
+	agentTurnLoops := handler.NewAgentTurnLoopManager(asmWorkerCtx, agentHandler.TaskManager(), log.Logger)
+	deliverASMContinuationTurn := func(turnCtx context.Context, continuation *database.ASMAgentContinuation, alreadyClaimed bool) error {
+		if !alreadyClaimed {
+			claimed, accepted, err := db.ClaimASMAgentContinuationForDelivery(continuation.ID)
+			if err != nil {
+				return err
+			}
+			if !accepted {
+				if claimed.Status == "agent_consumed" {
+					return nil
+				}
+				if claimed.Status == "user_stopped" {
+					return fmt.Errorf("用户已停止来源 Agent 对话")
+				}
+				return fmt.Errorf("ASM Agent 联动当前状态不可执行: %s", claimed.Status)
+			}
+			*continuation = *claimed
+		}
+		prompt, hasPendingResults, err := asmService.PrepareAgentContinuationPrompt(continuation)
+		if err != nil {
+			return fmt.Errorf("生成 ASM Agent 联动提示词失败: %w", err)
+		}
+		if !hasPendingResults {
+			return nil
+		}
+		if continuation.Status == "user_stopped" {
+			return fmt.Errorf("用户已停止来源 Agent 对话")
+		}
+
+		access, err := db.ResolveRBACAccess(continuation.OwnerUserID)
+		if err != nil {
+			return fmt.Errorf("恢复 ASM 对话权限失败: %w", err)
+		}
+		if !access.User.Enabled {
+			return fmt.Errorf("ASM 对话所属用户已停用")
+		}
+		conversation, err := db.GetConversation(continuation.ConversationID)
+		if err != nil {
+			return err
+		}
+		principal := authctx.NewPrincipalWithScopes(access.User.ID, access.User.Username, access.Scope, access.Permissions, access.PermissionScopes)
+		logicalStartedAt := time.Time{}
+		if continuation.AgentStartedAt != nil {
+			logicalStartedAt = *continuation.AgentStartedAt
+		}
+		if logicalStartedAt.IsZero() {
+			logicalStartedAt, err = db.GetPendingAssistantTurnStartedAt(continuation.ConversationID)
+			if err != nil {
+				return fmt.Errorf("恢复 ASM 续跑累计时间失败: %w", err)
+			}
+		}
+		if !continuation.AgentWasRunning && !logicalStartedAt.IsZero() {
+			if _, err = db.FinalizePendingAssistantForASMContinuation(continuation.ConversationID, logicalStartedAt, time.Now().UTC()); err != nil {
+				return fmt.Errorf("结束 ASM 续跑前置任务失败: %w", err)
+			}
+		}
+		_, _, err = agentHandler.ProcessMessageForRobotAt(turnCtx, "asm-auto-resume", principal, continuation.ConversationID, prompt, conversation.RoleName, conversation.AgentMode, logicalStartedAt, func() error {
+			latest, readErr := db.GetASMAgentContinuation(continuation.ID)
+			if readErr != nil {
+				return readErr
+			}
+			if latest.Status == "user_stopped" {
+				return fmt.Errorf("用户已停止来源 Agent 对话")
+			}
+			now := time.Now().UTC()
+			continuation.Status = "completed"
+			continuation.CompletedAt = &now
+			continuation.LastError = ""
+			if updateErr := db.UpdateASMAgentContinuation(continuation); updateErr != nil {
+				return updateErr
+			}
+			latest, readErr = db.GetASMAgentContinuation(continuation.ID)
+			if readErr != nil {
+				return readErr
+			}
+			if latest.Status == "user_stopped" {
+				return fmt.Errorf("用户已停止来源 Agent 对话")
+			}
+			return nil
+		})
+		return err
+	}
+	asmService.SetAgentContinuationHooks(
+		func(conversationID string) (bool, time.Time) {
+			return agentHandler.ConversationTaskRuntimeState(conversationID)
+		},
+		func(ctx context.Context, continuation *database.ASMAgentContinuation, _ string) error {
+			if continuation.DeliveryMode == asm.ContinuationDeliveryNextCheckpoint && continuation.AgentWasRunning {
+				prompt, hasPendingResults, err := asmService.PrepareAgentContinuationPrompt(continuation)
+				if err != nil {
+					return fmt.Errorf("生成 ASM Agent 联动提示词失败: %w", err)
+				}
+				if !hasPendingResults {
+					return nil
+				}
+				claimed, accepted, err := db.ClaimASMAgentContinuationForDelivery(continuation.ID)
+				if err != nil {
+					return err
+				}
+				if !accepted {
+					if claimed.Status == "agent_consumed" {
+						return nil
+					}
+					if claimed.Status == "user_stopped" {
+						return fmt.Errorf("用户已停止来源 Agent 对话")
+					}
+					return fmt.Errorf("ASM Agent 联动当前状态不可执行: %s", claimed.Status)
+				}
+				*continuation = *claimed
+				if agentHandler.TaskManager().PushAgentTurnLoopSafePoint(continuation.ConversationID, prompt) {
+					now := time.Now().UTC()
+					continuation.Status, continuation.CompletedAt, continuation.LastError = "completed", &now, ""
+					return db.UpdateASMAgentContinuation(continuation)
+				}
+				return agentTurnLoops.EnqueueAndWait(ctx, continuation.ConversationID, continuation.ID, func(turnCtx context.Context) error {
+					return deliverASMContinuationTurn(turnCtx, continuation, true)
+				})
+			}
+			return agentTurnLoops.EnqueueAndWait(ctx, continuation.ConversationID, continuation.ID, func(turnCtx context.Context) error {
+				return deliverASMContinuationTurn(turnCtx, continuation, false)
+			})
+		},
+	)
+	asmService.StartResultSyncWorker(asmWorkerCtx, 10*time.Second)
+
 	// 设置漏洞工具注册器（内置工具，必须设置）
 	vulnerabilityRegistrar := func() error {
 		registerVulnerabilityTools(mcpServer, db, log.Logger)
 		registerAssetTools(mcpServer, db, log.Logger)
+		registerProjectScopeTools(mcpServer, db, log.Logger)
 		registerProjectFactTools(mcpServer, db, cfg, log.Logger)
 		registerVisionTools(mcpServer, cfg, log.Logger)
 		return nil
@@ -593,11 +752,17 @@ func New(cfg *config.Config, log *logger.Logger, configPath, updateActivation st
 	configHandler.SetSkillsToolRegistrar(func() error { return nil })
 
 	handler.RegisterBatchTaskMCPTools(mcpServer, agentHandler, log.Logger)
+	handler.RegisterDeepAssessmentMCPTools(mcpServer, agentHandler, log.Logger)
 	batchTaskToolRegistrar := func() error {
 		handler.RegisterBatchTaskMCPTools(mcpServer, agentHandler, log.Logger)
+		handler.RegisterDeepAssessmentMCPTools(mcpServer, agentHandler, log.Logger)
 		return nil
 	}
 	configHandler.SetBatchTaskToolRegistrar(batchTaskToolRegistrar)
+	configHandler.SetASMToolRegistrar(func() error {
+		registerASMTools(mcpServer, asmService, db, log.Logger)
+		return nil
+	})
 
 	// 设置知识库初始化器（用于动态初始化，需要在 App 创建后设置）
 	configHandler.SetKnowledgeInitializer(func() (*handler.KnowledgeHandler, error) {
@@ -664,6 +829,7 @@ func New(cfg *config.Config, log *logger.Logger, configPath, updateActivation st
 		wechatRobotHandler,
 		configHandler,
 		externalMCPHandler,
+		asmHandler,
 		attackChainHandler,
 		app, // 传递 App 实例以便动态获取 knowledgeHandler
 		vulnerabilityHandler,
@@ -783,7 +949,7 @@ func (a *App) RunWithContext(ctx context.Context) error {
 			a.logger.Warn("Plugin runtime unavailable", zap.Error(err))
 		}
 	}
-	srv := &http.Server{Addr: addr, Handler: mainHandler}
+	srv := &http.Server{Addr: addr, Handler: mainHandler, ReadHeaderTimeout: 15 * time.Second}
 	var mainMux *mainServerMux
 	httpRedirect := config.ServerHTTPRedirectEnabled(&a.config.Server)
 	if tlsMode != mainTLSOff {
@@ -869,6 +1035,13 @@ func (a *App) Shutdown() {
 }
 
 func (a *App) shutdown() {
+	defer func() {
+		if sb := sandbox.Default(); sb != nil {
+			if err := sb.Close(); err != nil {
+				a.logger.Warn("Sandbox cleanup unconfirmed", zap.Error(err))
+			}
+		}
+	}()
 	if a.pluginHub != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 32*time.Second)
 		if err := a.pluginHub.Close(ctx); err != nil {
@@ -882,6 +1055,10 @@ func (a *App) shutdown() {
 	if a.alertCancel != nil {
 		a.alertCancel()
 		a.alertCancel = nil
+	}
+	if a.asmResultSyncCancel != nil {
+		a.asmResultSyncCancel()
+		a.asmResultSyncCancel = nil
 	}
 
 	// 停止钉钉/飞书长连接
@@ -1021,6 +1198,7 @@ func setupRoutes(
 	wechatRobotHandler *handler.WechatRobotHandler,
 	configHandler *handler.ConfigHandler,
 	externalMCPHandler *handler.ExternalMCPHandler,
+	asmHandler *handler.ASMHandler,
 	attackChainHandler *handler.AttackChainHandler,
 	app *App, // 传递 App 实例以便动态获取 knowledgeHandler
 	vulnerabilityHandler *handler.VulnerabilityHandler,
@@ -1073,6 +1251,7 @@ func setupRoutes(
 	}
 
 	protected := api.Group("")
+	protected.Use(handler.MaintenanceGate())
 	protected.Use(platformAuth)
 	protected.Use(security.RBACMiddlewareWithDenyHook(app.db, func(c *gin.Context, reason, permission string) {
 		if auditSvc != nil {
@@ -1149,6 +1328,7 @@ func setupRoutes(
 		// 多代理路由常注册；是否可用由运行时 h.config.MultiAgent.Enabled 决定（应用配置后无需重启）
 		protected.POST("/multi-agent", agentHandler.MultiAgentLoop)
 		protected.POST("/multi-agent/stream", agentHandler.MultiAgentLoopStream)
+		protected.GET("/multi-agent/profiles", agentHandler.ListAgentProfiles)
 		protected.GET("/multi-agent/markdown-agents", markdownAgentsHandler.ListMarkdownAgents)
 		protected.GET("/multi-agent/markdown-agents/:filename", markdownAgentsHandler.GetMarkdownAgent)
 		protected.POST("/multi-agent/markdown-agents", markdownAgentsHandler.CreateMarkdownAgent)
@@ -1188,10 +1368,15 @@ func setupRoutes(
 		protected.GET("/deep-assessments/:id/surface-items", agentHandler.DeepAssessmentSurfaceItems)
 		protected.POST("/deep-assessments/:id/surface-items", agentHandler.DeepAssessmentSurfaceItems)
 		protected.PUT("/deep-assessments/:id/surface-items/:itemId", agentHandler.DeepAssessmentSurfaceItems)
+		protected.GET("/deep-assessments/:id/credentials", agentHandler.DeepAssessmentCredentials)
+		protected.POST("/deep-assessments/:id/credentials", agentHandler.DeepAssessmentCredentials)
+		protected.PUT("/deep-assessments/:id/credentials/:credId", agentHandler.DeepAssessmentCredentials)
+		protected.DELETE("/deep-assessments/:id/credentials/:credId", agentHandler.DeepAssessmentCredentials)
 		protected.GET("/deep-assessments/:id/facts", agentHandler.DeepAssessmentFacts)
 		protected.GET("/deep-assessments/:id/acceptance", agentHandler.DeepAssessmentAcceptance)
 		protected.POST("/deep-assessments/:id/acceptance/auto-link", agentHandler.AutoLinkDeepAssessmentAcceptance)
 		protected.GET("/deep-assessments/:id/coverage", agentHandler.DeepAssessmentCoverage)
+		protected.GET("/deep-assessments/:id/ledger", agentHandler.DeepAssessmentLedger)
 		protected.GET("/deep-assessments/:id/acceptance/sources", agentHandler.DeepAssessmentAcceptanceSources)
 		protected.PUT("/deep-assessments/:id/acceptance/:criterion", agentHandler.SaveDeepAssessmentAcceptance)
 		protected.GET("/deep-assessments/:id/evidence-path", agentHandler.DeepAssessmentEvidencePath)
@@ -1201,12 +1386,16 @@ func setupRoutes(
 		protected.GET("/deep-assessments/:id/intents", agentHandler.DeepAssessmentIntents)
 		protected.GET("/deep-assessments/:id/graph/node", agentHandler.DeepAssessmentNode)
 		protected.GET("/deep-assessments/:id/vulnerabilities", agentHandler.DeepAssessmentFindings)
+		protected.GET("/deep-assessments/:id/vulnerability-cases", agentHandler.DeepAssessmentVulnerabilityCases)
+		protected.POST("/deep-assessments/:id/vulnerabilities/consolidate", agentHandler.ConsolidateDeepAssessmentFindings)
 		protected.GET("/deep-assessments/:id/vulnerabilities/:vulnerabilityId", agentHandler.DeepAssessmentFinding)
+		protected.GET("/deep-assessments/:id/vulnerabilities/:vulnerabilityId/export", agentHandler.ExportDeepAssessmentFindingMarkdown)
 		protected.GET("/deep-assessments/:id/steps/:stepId", agentHandler.DeepAssessmentStep)
 		protected.GET("/deep-assessments/:id/events", agentHandler.DeepAssessmentEvents)
 		protected.GET("/deep-assessments/:id/receipts", agentHandler.DeepAssessmentReceipts)
 		protected.GET("/deep-assessments/:id/report", agentHandler.DeepAssessmentReport)
 		protected.POST("/deep-assessments/:id/control/:action", agentHandler.ControlDeepAssessment)
+		protected.POST("/deep-assessments/:id/sync-ledger", agentHandler.SyncDeepAssessmentProjectLedger)
 		protected.DELETE("/deep-assessments/:id", agentHandler.DeleteDeepAssessment)
 		// 批量任务管理
 		protected.POST("/batch-tasks", agentHandler.CreateBatchQueue)
@@ -1238,6 +1427,10 @@ func setupRoutes(
 		protected.DELETE("/conversations/:id", conversationHandler.DeleteConversation)
 		protected.POST("/conversations/:id/delete-turn", conversationHandler.DeleteConversationTurn)
 		protected.PUT("/conversations/:id/pinned", conversationHandler.UpdateConversationPinned)
+		protected.PUT("/conversations/:id/archive", conversationHandler.SetConversationArchived)
+		protected.POST("/conversations/batch-archive", conversationHandler.BatchArchiveConversations)
+		protected.POST("/conversations/:id/archive-ledger/preview", conversationHandler.PreviewConversationArchiveLedger)
+		protected.POST("/conversations/:id/archive-ledger/commit", conversationHandler.CommitConversationArchiveLedger)
 
 		// 监控
 		protected.GET("/monitor", monitorHandler.Monitor)
@@ -1252,7 +1445,11 @@ func setupRoutes(
 		protected.POST("/notifications/read", notificationHandler.MarkRead)
 
 		// 配置管理
+		configHandler.RegisterOperationsRoutes(protected)
 		protected.GET("/config", configHandler.GetConfig)
+		protected.GET("/config/web-search", configHandler.GetWebSearch)
+		protected.PUT("/config/web-search", configHandler.UpdateWebSearch)
+		protected.POST("/config/web-search/test", configHandler.TestWebSearch)
 		protected.GET("/tool-guard", configHandler.GetToolGuard)
 		protected.PUT("/tool-guard", configHandler.UpdateToolGuard)
 		protected.POST("/tool-guard/test", configHandler.TestToolGuard)
@@ -1276,6 +1473,7 @@ func setupRoutes(
 		protected.POST("/system/update/apply", updateHandler.Apply)
 		protected.POST("/system/update/restart", updateHandler.Restart)
 		protected.POST("/system/update/rollback", updateHandler.Rollback)
+		protected.POST("/system/update/rollback/job", updateHandler.StartRollback)
 		protected.POST("/system/update/adopt", updateHandler.Adopt)
 		protected.POST("/system/update/source", updateHandler.SaveSource)
 
@@ -1304,6 +1502,31 @@ func setupRoutes(
 		protected.DELETE("/external-mcp/:name", externalMCPHandler.DeleteExternalMCP)
 		protected.POST("/external-mcp/:name/start", externalMCPHandler.StartExternalMCP)
 		protected.POST("/external-mcp/:name/stop", externalMCPHandler.StopExternalMCP)
+		protected.GET("/external-mcp/:name/trust", externalMCPHandler.GetExternalMCPTrust)
+		protected.POST("/external-mcp/:name/trust/approve", externalMCPHandler.ApproveExternalMCPTrust)
+
+		// ASM 外部攻击面平台统一管理、任务中心、Agent 联动与资产/漏洞库深度导入
+		protected.GET("/asm/resources", asmHandler.List)
+		protected.POST("/asm/resources", asmHandler.Create)
+		protected.PUT("/asm/resources/:id", asmHandler.Update)
+		protected.DELETE("/asm/resources/:id", asmHandler.Delete)
+		protected.POST("/asm/resources/:id/test", asmHandler.Test)
+		protected.GET("/asm/resources/:id/task-profile", security.RequirePermission("mcp:read"), asmHandler.TaskProfile)
+		protected.GET("/asm/resources/:id/task-options", security.RequirePermission("mcp:read"), asmHandler.TaskOptions)
+		protected.POST("/asm/resources/:id/templates", security.RequirePermission("mcp:write"), asmHandler.CreateTemplate)
+		protected.POST("/asm/resources/:id/tasks", security.RequirePermission("mcp:write"), asmHandler.CreateTask)
+		protected.GET("/asm/agent-continuations", security.RequirePermission("mcp:read"), asmHandler.ListAgentContinuations)
+		protected.GET("/asm/tasks", asmHandler.ListTaskHistory)
+		protected.GET("/asm/tasks/:id", asmHandler.GetTaskHistory)
+		protected.POST("/asm/tasks/:id/sync", asmHandler.SyncTaskHistory)
+		protected.POST("/asm/tasks/:id/stop", security.RequirePermission("mcp:write"), asmHandler.StopTaskHistory)
+		protected.GET("/asm/tasks/:id/results", asmHandler.TaskHistoryResults)
+		protected.GET("/asm/tasks/:id/results/detail", asmHandler.TaskHistoryResultDetail)
+		protected.POST("/asm/tasks/:id/results/sync", asmHandler.SyncTaskResults)
+		protected.POST("/asm/tasks/:id/screenshots/sync", asmHandler.SyncTaskScreenshots)
+		protected.POST("/asm/tasks/:id/import-assets", security.RequirePermission("mcp:read"), asmHandler.ImportTaskAssets)
+		protected.POST("/asm/tasks/:id/import-vulnerabilities", security.RequirePermission("mcp:read"), asmHandler.ImportTaskVulnerabilities)
+		protected.GET("/asm/screenshots/:id/content", asmHandler.ScreenshotContent)
 
 		// 攻击链可视化
 		protected.GET("/attack-chain/:conversationId", attackChainHandler.GetAttackChain)
@@ -1462,6 +1685,7 @@ func setupRoutes(
 		protected.GET("/vulnerabilities/stats", vulnerabilityHandler.GetVulnerabilityStats)
 		protected.POST("/vulnerabilities/cases", vulnerabilityHandler.MergeVulnerabilities)
 		protected.POST("/vulnerabilities/cases/:caseID/split", vulnerabilityHandler.DissolveVulnerabilityCase)
+		protected.GET("/vulnerabilities/:id/export", vulnerabilityHandler.ExportVulnerabilityMarkdown)
 		protected.GET("/vulnerability-alerts/subscription", vulnerabilityHandler.GetMyAlertSubscription)
 		protected.PUT("/vulnerability-alerts/subscription", vulnerabilityHandler.UpdateMyAlertSubscription)
 		protected.GET("/vulnerabilities/:id", vulnerabilityHandler.GetVulnerability)
@@ -1495,6 +1719,11 @@ func setupRoutes(
 		protected.DELETE("/projects/:id/facts/:factId", projectHandler.DeleteFact)
 		protected.POST("/projects/:id/facts/deprecate", projectHandler.DeprecateFact)
 		protected.POST("/projects/:id/facts/restore", projectHandler.RestoreFact)
+		protected.GET("/projects/:id/credentials", projectHandler.ListCredentials)
+		protected.POST("/projects/:id/credentials", projectHandler.CreateCredential)
+		protected.PUT("/projects/:id/credentials/:credId", projectHandler.UpdateCredential)
+		protected.POST("/projects/:id/credentials/:credId/revoke", projectHandler.RevokeCredential)
+		protected.DELETE("/projects/:id/credentials/:credId", projectHandler.DeleteCredential)
 
 		// WebShell 管理（代理执行 + 连接配置存 SQLite）
 		protected.GET("/webshell/connections", webshellHandler.ListConnections)
@@ -1620,10 +1849,21 @@ func setupRoutes(
 	// OpenAPI规范（需要认证，避免暴露API结构信息）
 	protected.GET("/openapi/spec", openAPIHandler.GetOpenAPISpec)
 
+	registerFrontendRoutes(router)
+}
+
+func registerFrontendRoutes(router *gin.Engine) {
 	// 静态文件（前端为 React + Semi Design 单页应用，构建产物在 web/static/app）
 	// 带内容哈希的 Vite 产物使用长期不可变缓存，减少跨境与高延迟链路重复下载。
+	// 仅显式挂载现行静态目录与文件，避免覆盖升级后磁盘上残留的旧版经典前端资源继续被访问。
 	staticGroup := router.Group("/static", staticCacheControlMiddleware())
-	staticGroup.Static("/", "./web/static")
+	staticGroup.Static("/app", "./web/static/app")
+	staticGroup.Static("/i18n", "./web/static/i18n")
+	staticGroup.Static("/images", "./web/static/images")
+	staticGroup.Static("/licenses", "./web/static/licenses")
+	staticGroup.StaticFile("/favicon.ico", "./web/static/favicon.ico")
+	staticGroup.StaticFile("/logo.png", "./web/static/logo.png")
+	staticGroup.StaticFile("/site.webmanifest", "./web/static/site.webmanifest")
 
 	// API 文档已并入单页应用路由（#/api-docs），保留旧地址跳转
 	router.GET("/api-docs", func(c *gin.Context) {

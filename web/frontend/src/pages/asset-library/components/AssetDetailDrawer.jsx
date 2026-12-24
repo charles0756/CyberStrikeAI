@@ -7,7 +7,7 @@ import { CopyButton, KeyValueList } from '../../../components/ui';
 import { formatDateTime } from '../../../lib/format';
 import { useT } from '../../../lib/i18n';
 import { AssetStatusTag, ProtocolTag, RiskTag, TagList } from './AssetBits';
-import { criticalityLabel, environmentLabel, riskLabel } from './assetConstants';
+import { criticalityLabel, environmentLabel, riskLabel, sourceLabel } from './assetConstants';
 import { assetServiceLabel, assetTargetLabel } from './assetTarget';
 
 const { Text } = Typography;
@@ -29,8 +29,9 @@ export default function AssetDetailDrawer({ asset, visible, onClose, onEdit, onD
     }, [visible, asset?.id]);
     if (!asset) return null;
 
+    const isASMScanTask = String(asset.last_scan_task_id || '').startsWith('asmtask_');
     const openVulnerabilities = () => {
-        if (asset.last_scan_task_id) {
+        if (asset.last_scan_task_id && !isASMScanTask) {
             navigate(`/vulnerabilities?task_id=${encodeURIComponent(asset.last_scan_task_id)}`);
             return;
         }
@@ -39,7 +40,13 @@ export default function AssetDetailDrawer({ asset, visible, onClose, onEdit, onD
             return;
         }
         const host = asset.host || asset.domain || asset.ip || '';
-        navigate(host ? `/vulnerabilities?host_q=${encodeURIComponent(host)}` : '/vulnerabilities');
+        const qs = new URLSearchParams();
+        if (asset.project_id) qs.set('project_id', asset.project_id);
+        if (host) {
+            if (isASMScanTask) qs.set('q', host);
+            else qs.set('host_q', host);
+        }
+        navigate(qs.toString() ? `/vulnerabilities?${qs}` : '/vulnerabilities');
     };
 
     const items = [
@@ -50,8 +57,8 @@ export default function AssetDetailDrawer({ asset, visible, onClose, onEdit, onD
         { label: t('assets.project', null, '所属项目'), value: asset.project_name || asset.project_id || '—' },
         { label: t('assets.status', null, '状态'), value: <AssetStatusTag status={asset.status} /> },
         { label: t('assets.riskLevel', null, '风险等级'), value: <RiskTag asset={asset} /> },
-        { label: t('assets.environment', null, '环境'), value: environmentLabel(asset.environment) || '—' },
-        { label: t('assets.criticality', null, '重要性'), value: criticalityLabel(asset.criticality) || '—' },
+        { label: t('assets.environment', null, '环境'), value: environmentLabel(asset.environment, t) || '—' },
+        { label: t('assets.criticality', null, '重要性'), value: criticalityLabel(asset.criticality, t) || '—' },
         {
             label: t('assets.location', null, '地区'),
             value: [asset.country, asset.province, asset.city].filter(Boolean).join(' / ') || '—'
@@ -61,7 +68,7 @@ export default function AssetDetailDrawer({ asset, visible, onClose, onEdit, onD
         { label: t('assets.businessSystem', null, '业务系统'), value: asset.business_system || '—' },
         { label: t('assets.title', null, '标题/指纹'), value: asset.title || '—' },
         { label: t('assets.server', null, '服务指纹'), value: asset.server || '—' },
-        { label: t('assets.source', null, '来源'), value: asset.source || '—' },
+        { label: t('assets.source', null, '来源'), value: sourceLabel(asset.source, t) || '—' },
         {
             label: t('assets.sourceQuery', null, '来源查询'),
             value: asset.source_query ? <Text code size="small">{asset.source_query}</Text> : '—'
@@ -70,9 +77,9 @@ export default function AssetDetailDrawer({ asset, visible, onClose, onEdit, onD
         { label: t('assets.firstSeen', null, '首次发现'), value: formatDateTime(asset.first_seen_at) },
         { label: t('assets.lastSeen', null, '最近发现'), value: formatDateTime(asset.last_seen_at) },
         { label: t('assets.lastScan', null, '上次扫描'), value: formatDateTime(asset.last_scan_at) },
-        { label: '创建时间', value: formatDateTime(asset.created_at) },
-        { label: '更新时间', value: formatDateTime(asset.updated_at) },
-        { label: '资产 ID', value: <Text copyable={{ content: asset.id }} size="small">{asset.id}</Text> }
+        { label: t('common.createdAt', null, '创建时间'), value: formatDateTime(asset.created_at) },
+        { label: t('common.updatedAt', null, '更新时间'), value: formatDateTime(asset.updated_at) },
+        { label: t('assets.assetId', null, '资产 ID'), value: <Text copyable={{ content: asset.id }} size="small">{asset.id}</Text> }
     ];
 
     return (
@@ -108,16 +115,16 @@ export default function AssetDetailDrawer({ asset, visible, onClose, onEdit, onD
                     <Text type="tertiary" size="small">
                         {t('assets.relatedVulnerabilities', null, '相关漏洞')}：
                         {Number(asset.vulnerability_count || 0)}
-                        {asset.risk_level ? `（${riskLabel(asset.risk_level)}）` : ''}
+                        {asset.risk_level ? `（${riskLabel(asset.risk_level, t)}）` : ''}
                     </Text>
                 </Space>
             </div>
             <Divider margin="12px" />
             <KeyValueList items={items} columns={2} />
             <Divider margin="12px" />
-            <Text strong>项目事实</Text>
+            <Text strong>{t('projects.linkedFacts')}</Text>
             {facts.length === 0 ? (
-                <Text type="tertiary" size="small">还没有关联到这条资产的项目事实。</Text>
+                <Text type="tertiary" size="small">{t('assetRecords.noFacts')}</Text>
             ) : facts.map(fact => (
                 <div key={fact.id} className="asset-library-detail-target">
                     <Text>{fact.summary || fact.fact_key}</Text>
@@ -128,22 +135,30 @@ export default function AssetDetailDrawer({ asset, visible, onClose, onEdit, onD
                                 theme="borderless"
                                 onClick={() => navigate(`/chat?conversation=${encodeURIComponent(fact.source_conversation_id)}`)}
                             >
-                                打开来源会话
+                                {t('projects.originConversation')}
                             </Button>
                         ) : null}
                         {fact.project_id ? (
                             <Button size="small" theme="borderless" onClick={() => navigate(`/projects/${fact.project_id}?tab=facts`)}>
-                                项目事实
+                                {t('projects.linkedFacts')}
                             </Button>
                         ) : null}
                     </Space>
                 </div>
             ))}
             <Divider margin="12px" />
-            <Space>
+            <Space wrap>
                 <Button theme="light" onClick={openVulnerabilities}>
                     {t('assets.viewRelatedVulnerabilities', null, '查看关联漏洞')}
                 </Button>
+                {isASMScanTask && (
+                    <Button
+                        theme="borderless"
+                        onClick={() => navigate(`/asm-scan?task=${encodeURIComponent(asset.last_scan_task_id)}`)}
+                    >
+                        {t('assets.viewAsmScanRecord', null, '查看 ASM 扫描记录')}
+                    </Button>
+                )}
                 {asset.project_id && (
                     <Button
                         theme="borderless"

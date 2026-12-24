@@ -1,24 +1,31 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { InMemoryCredentialStore, retryAssistantCall, type Model, type Api, type AssistantMessage, type ImageContent, type Message, type RetryPolicy } from "@earendil-works/pi-ai";
+import { InMemoryCredentialStore, isContextOverflow, isRetryableAssistantError, retryDelayMs, type Model, type Api, type AssistantMessage, type ImageContent, type Message, type RetryPolicy } from "@earendil-works/pi-ai";
+import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import {
   createAgentSession, createExtensionRuntime, ModelRuntime, SessionManager, SettingsManager,
   type AgentSession, type ResourceLoader, type ToolDefinition,
   DefaultResourceLoader, createToolSearchExtension, createCodemodeExtension, loadSkills, formatSkillsForPrompt,
 } from "@earendil-works/pi-coding-agent";
 import { PROTOCOL_VERSION, RecordReader, send } from "./protocol.js";
+import { nativeHostTool, schemaTool } from "./native-tools.js";
+import { createProviderDiagnostics } from "./diagnostics.js";
 import { installModelFetchPolicy } from "./network.js";
+import { withOpenAITextStreamCompatibility } from "./openai-stream.js";
 import { compactToolJSON } from "./tool-output.js";
 
 installModelFetchPolicy();
 
 interface ModelConfig {
+  channelId?: string;
+  channelName?: string;
   provider: string;
   api?: "openai-completions" | "openai-responses" | "anthropic-messages" | "google-generative-ai" | "google-vertex"
     | "bedrock-converse-stream" | "mistral-conversations" | "azure-openai-responses";
   id: string; baseUrl: string; apiKey: string; headers?: Record<string, string>;
-  contextWindow: number; maxTokens: number; temperature?: number; thinking?: string;
+  contextWindow: number; maxTokens: number; temperature?: number; reasoning?: boolean; thinking?: string;
+  thinkingLevelMap?: Record<string, string | null>;
   imageInput?: boolean;
   extraFields?: Record<string, unknown>;
   compat?: Record<string, unknown>; inputBudget?: number;
@@ -26,6 +33,7 @@ interface ModelConfig {
 }
 interface NativeReceipt { sessionEntryId: string; providerId: string; name: string; content: string; executionId?: string; isError: boolean }
 interface RunRequest {
+ diagnosticBytes?: number;
   nativeWorkflow?: { receipts?: NativeReceipt[]; resumeRequired?: boolean; context?: string; completionTool: string; checkpointTool?: string; segmentSeconds?: number; wrapupPrompt?: string; wrapupTurns?: number; skillPaths?: string[] };
   generateOnly?: boolean;
   runId: string; conversationId: string; systemPrompt: string; systemPromptDynamic?: string; message: string;
@@ -40,7 +48,8 @@ interface RunRequest {
   toolSearchMinTools?: number;
   codemode?: boolean; codemodeMode?: "on" | "only"; codemodeInlineBudget?: number;
 }
-interface ToolReply { content: string; images?: Omit<ImageContent, "type">[]; isError?: boolean; executionId?: string; terminate?: boolean; structuredContent?: Record<string, unknown> }
+interface ToolUsage { kind?: string; provider?: string; model?: string; note?: string; input?: number; output?: number; cacheRead?: number; cacheWrite?: number; totalTokens?: number }
+interface ToolReply { content: string; images?: Omit<ImageContent, "type">[]; isError?: boolean; executionId?: string; terminate?: boolean; structuredContent?: Record<string, unknown>; usage?: ToolUsage }
 
 interface ActiveRun {
   keepAlive: boolean;
@@ -51,6 +60,8 @@ interface ActiveRun {
   toolSequence: number;
   generationAbort: AbortController;
   steeringBeforeSession?: string[];
+  workingDir?: string;
+  nativeGrants: Set<string>;
   pending: Map<string, { resolve: (r: ToolReply) => void; reject: (e: Error) => void }>;
 }
 
@@ -70,7 +81,23 @@ function resources(prompt: string): ResourceLoader {
   };
 }
 
-function hostTool(current: ActiveRun, def: RunRequest["tools"][number], imageInput: boolean, recorded?: (name: string, reply: ToolReply) => void, entryFor?: (providerId: string) => string | undefined): ToolDefinition {
+function recordToolUsage(manager: SessionManager, fallbackModel: ModelConfig, usage: ToolUsage): void {
+  const input = Math.max(0, Math.trunc(usage.input ?? 0));
+  const output = Math.max(0, Math.trunc(usage.output ?? 0));
+  const cacheRead = Math.max(0, Math.trunc(usage.cacheRead ?? 0));
+  const cacheWrite = Math.max(0, Math.trunc(usage.cacheWrite ?? 0));
+  const totalTokens = Math.max(Math.trunc(usage.totalTokens ?? 0), input + output + cacheRead + cacheWrite);
+  if (totalTokens <= 0) return;
+  manager.appendUsage(
+    usage.kind || "subagent",
+    usage.provider || fallbackModel.provider || "cyberstrike",
+    usage.model || fallbackModel.id,
+    { input, output, cacheRead, cacheWrite, totalTokens, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    usage.note,
+  );
+}
+
+function hostTool(current: ActiveRun, def: RunRequest["tools"][number], imageInput: boolean, recorded?: (name: string, reply: ToolReply) => void, entryFor?: (providerId: string) => string | undefined, onUsage?: (usage: ToolUsage) => void): ToolDefinition {
   return {
     name: def.name, label: def.name, description: def.description, parameters: def.parameters as never,
     outputSchema: def.outputSchema as never, annotations: def.annotations, namespace: def.namespace ? { name: def.namespace } : undefined,
@@ -88,14 +115,15 @@ function hostTool(current: ActiveRun, def: RunRequest["tools"][number], imageInp
           reject: (e) => { signal?.removeEventListener("abort", abort); reject(e); },
         });
         signal?.addEventListener("abort", abort, { once: true });
-        void send({ type: "tool_call", call: { id, providerId, sessionEntryId: entryFor?.(providerId), name: def.name, arguments: args } }).catch(reject);
+        void send({ type: "tool_call", call: { id, providerId, sessionEntryId: entryFor?.(providerId), name: def.name, arguments: args, native: ["read_file","write_file","edit_file","execute","ls","glob","grep"].includes(def.name) } }).catch(reject);
       });
+      if (reply.usage) onUsage?.(reply.usage);
       if (!reply.isError) recorded?.(def.name, reply);
       const content: any[] = [{ type: "text", text: reply.content + (recorded && !reply.isError ? "\n[Execution receipt: " + (reply.executionId || id) + "]" : "") }];
       if (imageInput && reply.images?.length) {
         for (const image of reply.images) content.push({ type: "image", data: image.data, mimeType: image.mimeType });
       }
-      return { content, details: { executionId: reply.executionId, ...(reply.structuredContent ? { structuredContent: reply.structuredContent } : {}) }, structuredContent: reply.structuredContent as never, isError: !!reply.isError, terminate: reply.terminate };
+      return { content, details: { executionId: reply.executionId, ...(reply.structuredContent ? { structuredContent: reply.structuredContent } : {}) }, structuredContent: (reply.structuredContent && "_pi_native_value" in reply.structuredContent ? reply.structuredContent._pi_native_value : reply.structuredContent) as never, isError: !!reply.isError, terminate: reply.terminate };
     },
   };
 }
@@ -111,7 +139,13 @@ function importHistory(manager: SessionManager, history: Record<string, any>[], 
     if (message.role === "user") manager.appendMessage({ role: "user", content: message.content ?? "", timestamp });
     else if (message.role === "assistant") {
       const content: any[] = [];
-      if (message.reasoning_content && model.api !== "anthropic-messages") content.push({ type: "thinking", thinking: message.reasoning_content });
+      if (message.reasoning_content && model.api !== "anthropic-messages") {
+        content.push({
+          type: "thinking",
+          thinking: message.reasoning_content,
+          ...((model.api ?? "openai-completions") === "openai-completions" ? { thinkingSignature: "reasoning_content" } : {}),
+        });
+      }
       if (typeof message.content === "string" && message.content) content.push({ type: "text", text: message.content });
       for (const call of message.tool_calls ?? []) {
         if (!replies.has(call.id)) continue; // An incomplete legacy call is never replayed.
@@ -264,6 +298,7 @@ function openSession(workingDir: string, sessionDir?: string): SessionManager {
 }
 
 async function run(req: RunRequest, current: ActiveRun): Promise<void> {
+ const diagnostic = createProviderDiagnostics(req?.diagnosticBytes || 0, [req?.model,...(req?.fallbackModels ?? [])].filter(Boolean).flatMap(m=>[m.apiKey,...Object.values(m.headers ?? {})]), data=>send({type:"event",event:{type:"model_http",data}}));
   let status = "completed";
   let failure = "";
   let manager: SessionManager | undefined;
@@ -272,7 +307,8 @@ async function run(req: RunRequest, current: ActiveRun): Promise<void> {
   try {
     if (!req.runId || !req.model?.id || !Array.isArray(req.tools)) throw new Error("Invalid run request");
     current.id = req.runId;
-    const workingDir = req.workingDir ? resolve(req.workingDir) : current.scratch;
+    const workingDir = req.workingDir ? resolve(req.workingDir) : process.cwd();
+    current.workingDir=workingDir;
     const names = req.tools.map(t => t.name);
     if (new Set(names).size !== names.length || names.some(n => !/^[a-zA-Z0-9_.-]+$/.test(n))) throw new Error("Invalid tool catalog");
     const codemodeEnabled = req.codemode === true && !names.includes("codemode");
@@ -291,11 +327,27 @@ async function run(req: RunRequest, current: ActiveRun): Promise<void> {
       const catalogModel = matchingModels.find(model => model.api === api) ??
         matchingModels.find(model => api === "openai-completions" && model.api === "openai-responses");
       const imageInput = config.imageInput ?? catalogModel?.input.includes("image") ?? false;
+      const reasoning = typeof config.reasoning === "boolean"
+        ? config.reasoning
+        : (config.thinking !== "off" && !!config.thinking);
+      const passthroughLevels = api === "openai-completions"
+        ? { xhigh: "xhigh", max: "max" }
+        : ((api === "openai-responses" || api === "azure-openai-responses") && !catalogModel?.thinkingLevelMap
+          ? { xhigh: "xhigh", max: "max" }
+          : undefined);
+      const thinkingLevelMap = config.thinkingLevelMap || passthroughLevels || catalogModel?.thinkingLevelMap
+        ? {
+            ...(api === "openai-completions" ? {} : (catalogModel?.thinkingLevelMap ?? {})),
+            ...(passthroughLevels ?? {}),
+            ...(config.thinkingLevelMap ?? {}),
+          }
+        : undefined;
       runtime.registerProvider(provider, {
       api, baseUrl: config.baseUrl, headers: config.headers,
-      models: [{ id: config.id, name: config.id, api, reasoning: config.thinking !== "off" && !!config.thinking,
+      models: [{ id: config.id, name: config.id, api, reasoning,
+        ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
         input: imageInput ? ["text", "image"] : ["text"], contextWindow: config.contextWindow || 128000, maxTokens: config.maxTokens || 16384, compat: config.compat,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+        cost: catalogModel?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
       });
       await runtime.setRuntimeApiKey(provider, config.apiKey || "local-no-key");
       const registered = runtime.getModel(provider, config.id);
@@ -313,31 +365,96 @@ async function run(req: RunRequest, current: ActiveRun): Promise<void> {
         } : message);
       }
       if (m.api === "openai-completions") messages = pairToolResults(messages);
-      return streamSimple(m, { ...context, messages }, {
+      let refusalText = "";
+      const upstream = streamSimple(m, { ...context, messages }, {
         ...options,
         transport: "sse",
+        ...(m.api === "openai-completions" ? {
+          fetch: withOpenAITextStreamCompatibility(options?.fetch ?? globalThis.fetch),
+          onProviderStreamEvent: async (chunk, currentModel) => {
+            await options?.onProviderStreamEvent?.(chunk, currentModel);
+            const refusal = (chunk as any)?.choices?.[0]?.delta?.refusal;
+            if (typeof refusal === "string" && refusal.length > 0) refusalText += refusal;
+          },
+        } : {}),
         onPayload: async (original, currentModel) => {
+          refusalText = "";
           const transformed = (await options?.onPayload?.(original, currentModel)) ?? original;
           if (!transformed || typeof transformed !== "object") return transformed;
           const payload = { ...transformed, ...modelConfigs.get(currentModel.provider)?.extraFields } as Record<string, unknown>;
           for (const key of ["model", "messages", "tools", "stream"]) {
             if (key in transformed) payload[key] = (transformed as Record<string, unknown>)[key];
           }
+          await diagnostic.payload(payload, currentModel);
           return payload;
         },
+        onResponse: async (response, model) => { await options?.onResponse?.(response, model); await diagnostic.response(response); },
       });
+      if (m.api !== "openai-completions") return upstream;
+      const bridged = new AssistantMessageEventStream();
+      void (async () => {
+        for await (const event of upstream) {
+          if (event.type === "done" && refusalText.trim().length > 0) {
+            const hasVisibleOutput = event.message.content.some(block =>
+              block.type === "toolCall" || (block.type === "text" && block.text.trim().length > 0));
+            if (!hasVisibleOutput) {
+              const modelIdx = physical.findIndex(p => p.provider === m.provider);
+              if (physical.length > 1 && modelIdx >= 0 && modelIdx < physical.length - 1) {
+                event.message.stopReason = "error";
+                event.message.errorMessage = `Provider safety refusal: ${refusalText.trim()}`;
+                bridged.push({ type: "error", reason: "error", error: event.message });
+                continue;
+              }
+              const textBlock = { type: "text" as const, text: refusalText };
+              const contentIndex = event.message.content.push(textBlock) - 1;
+              bridged.push({ type: "text_start", contentIndex, partial: event.message });
+              bridged.push({ type: "text_delta", contentIndex, delta: refusalText, partial: event.message });
+              bridged.push({ type: "text_end", contentIndex, content: refusalText, partial: event.message });
+            }
+          } else if (event.type === "error" && refusalText.trim().length > 0) {
+            const detail = refusalText.trim();
+            const currentMsg = event.error.errorMessage ?? "";
+            if (!currentMsg.includes(detail)) {
+              event.error.errorMessage = currentMsg ? `${currentMsg}: ${detail}` : detail;
+            }
+          }
+          bridged.push(event);
+        }
+        bridged.end();
+      })();
+      return bridged;
     };
     let model = physical[0];
+    let activeChannelIndex = 0;
+    const canFailoverMessage = (failedMessage: AssistantMessage | undefined, targetModel: Model<Api>): boolean => {
+      if (current.canceled) return false;
+      if (!failedMessage || failedMessage.stopReason !== "error") return false;
+      if (isContextOverflow(failedMessage, targetModel.contextWindow)) return false;
+      return true;
+    };
+    const failoverEventPayload = (fromIdx: number, toIdx: number, reason?: string) => ({
+      model: physical[toIdx].id,
+      channel: toIdx,
+      ...(configs[toIdx].channelId ? { channelId: configs[toIdx].channelId } : {}),
+      ...(configs[toIdx].channelName ? { channelName: configs[toIdx].channelName } : {}),
+      fromModel: physical[fromIdx].id,
+      ...(configs[fromIdx].channelId ? { fromChannelId: configs[fromIdx].channelId } : {}),
+      ...(configs[fromIdx].channelName ? { fromChannelName: configs[fromIdx].channelName } : {}),
+      ...(reason ? { reason: reason.slice(0, 240) } : {}),
+    });
     if (physical.length > 1) {
-      runtime.registerVirtualModel({ provider: "cyberstrike-router", id: "auto", name: "CyberStrikeAI channels",
+      runtime.registerVirtualModel({ provider: "cyberstrike-router", id: "auto", name: model.name || model.id,
         contextWindow: model.contextWindow, maxTokens: model.maxTokens, thinkingLevels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
         route: request => {
-          let index = request.reason === "user" ? 0 : Math.min(Math.max(Number(request.state) || 0, 0), physical.length - 1);
-          if (request.reason === "retry" && request.failed && !/context|token limit|401|403|unauthorized|forbidden|quota/i.test(request.failed.message.errorMessage ?? "")) {
+          let index = activeChannelIndex;
+          if (request.reason === "retry" && request.failed && canFailoverMessage(request.failed.message, request.failed.model ?? physical[index])) {
             const next = Math.min(index + 1, physical.length - 1);
-            if (next !== index) void send({ type: "event", event: { type: "model_failover", data: { model: physical[next].id, channel: next } } });
+            if (next !== index) {
+              void send({ type: "event", event: { type: "model_failover", data: failoverEventPayload(index, next, request.failed.message.errorMessage) } });
+            }
             index = next;
           }
+          activeChannelIndex = index;
           return { model: physical[index], thinkingLevel: (configs[index].thinking || "off") as any, state: index };
         },
       });
@@ -360,10 +477,12 @@ async function run(req: RunRequest, current: ActiveRun): Promise<void> {
     const systemPrompt = req.systemPrompt + skillsPrompt
       + (codemodeEnabled ? "\nUse codemode to batch, join, or filter multi-step tool calls in a single sandboxed JavaScript turn when raw tool outputs would be large." : "")
       + (req.systemPromptDynamic ?? "");
+    const fallbackBudget = Math.max(0, configs.length - 1);
+    const configuredRetryMax = req.retryMax && req.retryMax > 0 ? req.retryMax : 4;
     const retryPolicy: RetryPolicy = {
       enabled: true,
       baseDelayMs: 2_000,
-      maxRetries: req.retryMax && req.retryMax > 0 ? req.retryMax : Math.max(4, configs.length - 1),
+      maxRetries: Math.max(configuredRetryMax, fallbackBudget),
       maxAgentDelayMs: req.retryMaxDelayMs && req.retryMaxDelayMs > 0 ? req.retryMaxDelayMs : 30_000,
     };
     if (req.generateOnly) {
@@ -375,39 +494,66 @@ async function run(req: RunRequest, current: ActiveRun): Promise<void> {
         input.appendMessage({ role: "user", content: req.message, timestamp: Date.now() });
       }
       let channelIndex = 0;
-      const answer = await retryAssistantCall(
-        () => {
-          const target = physical[channelIndex];
-          const targetCfg = configs[channelIndex];
-          return runtime.completeSimple(target, {
-            systemPrompt,
-            messages: input.buildSessionContext().messages as Message[],
-            ...(req.tools.length ? { tools: req.tools } : {}),
-          }, {
-            maxTokens: targetCfg.maxTokens || req.model.maxTokens,
-            ...(typeof targetCfg.temperature === "number" ? { temperature: targetCfg.temperature } : (typeof req.model.temperature === "number" ? { temperature: req.model.temperature } : {})),
-            reasoning: (targetCfg.thinking && targetCfg.thinking !== "off" ? targetCfg.thinking : undefined) as any,
-            signal: current.generationAbort.signal,
-          });
-        },
-        retryPolicy,
-        current.generationAbort.signal,
-        {
-          onRetryScheduled: async (attempt, maxAttempts, delayMs, errorMessage) => {
-            if (physical.length > 1 && !/context|token limit|401|403|unauthorized|forbidden|quota/i.test(errorMessage)) {
-              const next = Math.min(channelIndex + 1, physical.length - 1);
-              if (next !== channelIndex) {
-                channelIndex = next;
-                await send({ type: "event", event: { type: "model_failover", data: { model: physical[next].id, channel: next } } }).catch(() => {});
-              }
-            }
-            await send({ type: "event", event: { type: "auto_retry_start", data: { attempt, maxAttempts, delayMs, errorMessage } } }).catch(() => {});
-          },
-          onRetryFinished: async (success, attempt, finalError) => {
-            await send({ type: "event", event: { type: "auto_retry_end", data: { success, attempt, ...(finalError ? { finalError } : {}) } } }).catch(() => {});
-          },
-        },
-      );
+      let attempt = 0;
+      let hadRetry = false;
+      const maxAttempts = retryPolicy.enabled ? retryPolicy.maxRetries : 0;
+      let answer: AssistantMessage;
+      for (;;) {
+        const target = physical[channelIndex];
+        const targetCfg = configs[channelIndex];
+        answer = await runtime.completeSimple(target, {
+          systemPrompt,
+          messages: input.buildSessionContext().messages as Message[],
+          ...(req.tools.length ? { tools: req.tools } : {}),
+        }, {
+          maxTokens: targetCfg.maxTokens || req.model.maxTokens,
+          ...(typeof targetCfg.temperature === "number" ? { temperature: targetCfg.temperature } : (typeof req.model.temperature === "number" ? { temperature: req.model.temperature } : {})),
+          reasoning: (targetCfg.thinking && targetCfg.thinking !== "off" ? targetCfg.thinking : undefined) as any,
+          signal: current.generationAbort.signal,
+        });
+        if (answer.stopReason === "aborted") {
+          if (hadRetry) await send({ type: "event", event: { type: "auto_retry_end", data: { success: false, attempt } } }).catch(() => {});
+          break;
+        }
+        if (answer.stopReason !== "error") {
+          if (hadRetry) await send({ type: "event", event: { type: "auto_retry_end", data: { success: true, attempt } } }).catch(() => {});
+          break;
+        }
+        const errorMessage = answer.errorMessage || "Unknown error";
+        const hasNextChannel = channelIndex + 1 < physical.length && canFailoverMessage(answer, target);
+        const retryableSameChannel = isRetryableAssistantError(answer);
+        if (attempt >= maxAttempts || (!hasNextChannel && !retryableSameChannel)) {
+          if (hadRetry) await send({ type: "event", event: { type: "auto_retry_end", data: { success: false, attempt, finalError: errorMessage } } }).catch(() => {});
+          break;
+        }
+        attempt++;
+        hadRetry = true;
+        const delayMs = hasNextChannel && !retryableSameChannel
+          ? Math.min(200, retryPolicy.maxAgentDelayMs ?? 30_000)
+          : retryDelayMs(retryPolicy, attempt);
+        if (hasNextChannel) {
+          const prevIndex = channelIndex;
+          channelIndex++;
+          await send({ type: "event", event: { type: "model_failover", data: failoverEventPayload(prevIndex, channelIndex, errorMessage) } }).catch(() => {});
+        }
+        await send({ type: "event", event: { type: "auto_retry_start", data: { attempt, maxAttempts, delayMs, errorMessage } } }).catch(() => {});
+        if (current.generationAbort.signal.aborted) {
+          await send({ type: "event", event: { type: "auto_retry_end", data: { success: false, attempt, finalError: errorMessage } } }).catch(() => {});
+          answer = { ...answer, stopReason: "aborted" };
+          break;
+        }
+        await new Promise<void>(resolveSleep => {
+          const onAbort = () => { clearTimeout(timer); resolveSleep(); };
+          const timer = setTimeout(() => { current.generationAbort.signal.removeEventListener("abort", onAbort); resolveSleep(); }, delayMs);
+          current.generationAbort.signal.addEventListener("abort", onAbort, { once: true });
+        });
+        if (current.generationAbort.signal.aborted) {
+          await send({ type: "event", event: { type: "auto_retry_end", data: { success: false, attempt, finalError: errorMessage } } }).catch(() => {});
+          answer = { ...answer, stopReason: "aborted" };
+          break;
+        }
+      }
+      diagnostic.event(answer);
       if (answer.stopReason === "aborted") { status = "canceled"; return; }
       if (answer.stopReason === "error") throw new Error(answer.errorMessage || "Model request failed");
       directResult = { response: answer.content.filter(b => b.type === "text").map(b => b.text).join(""), history: exportHistory([answer]), totalTokens: answer.usage.totalTokens };
@@ -427,10 +573,10 @@ async function run(req: RunRequest, current: ActiveRun): Promise<void> {
     const searchEnabled = req.toolSearch === true && names.length >= (req.toolSearchMinTools || 20) && !names.includes("tool_search");
     const always = new Set(["task", "exit", "transfer_to_agent", "write_todos", "TaskCreate", "TaskUpdate", "TaskGet", "TaskList", "skill", "read_file", "execute", "wait_tool_execution", "get_tool_execution", "cancel_tool_execution", ...(req.alwaysVisibleTools ?? [])]);
     const loader = resources(systemPrompt + (searchEnabled ? "\nDiscover additional task tools with tool_search. Search results enable matching tools for subsequent calls." : ""));
-    if (searchEnabled || workflow || codemodeEnabled) {
+    if (searchEnabled || workflow || codemodeEnabled || req.diagnosticBytes) {
       const extensions = new DefaultResourceLoader({ cwd: current.scratch, agentDir: current.scratch, settingsManager: SettingsManager.inMemory(),
         noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-        extensionFactories: [...(searchEnabled ? [createToolSearchExtension()] : []), ...(codemodeEnabled ? [createCodemodeExtension({
+        extensionFactories: [...(req.diagnosticBytes ? [(pi: any) => { pi.on("provider_stream_event", (event: any) => diagnostic.event(event)); }] : []), ...(searchEnabled ? [createToolSearchExtension()] : []), ...(codemodeEnabled ? [createCodemodeExtension({
           mode: req.codemodeMode === "only" ? "only" : "on",
           ...(req.codemodeInlineBudget && req.codemodeInlineBudget > 0 ? { inlineBudget: req.codemodeInlineBudget } : {}),
           // The host registers only its own channels; the built-in public catalog would expose unconfigured models.
@@ -462,10 +608,21 @@ async function run(req: RunRequest, current: ActiveRun): Promise<void> {
       } : undefined, workflow ? providerId => {
         const entry = [...manager!.getBranch()].reverse().find(e => e.type === "message" && e.message.role === "assistant" && e.message.content.some(b => b.type === "toolCall" && b.id === providerId));
         return entry?.id;
-      } : undefined), exposure: def.exposure ?? (searchEnabled && !always.has(def.name) ? "deferred" : "direct") })),
+      } : undefined, usage => recordToolUsage(manager!, req.model, usage)), ...(["read_file","write_file","edit_file","execute","ls","glob","grep"].includes(def.name) ? schemaTool(def.name,workingDir) : {}), exposure: def.exposure ?? (searchEnabled && !always.has(def.name) ? "deferred" : "direct") })),
       resourceLoader: loader,
     }));
-    if (searchEnabled || workflow || codemodeEnabled) await current.session!.bindExtensions({});
+    if (searchEnabled || workflow || codemodeEnabled || req.diagnosticBytes) await current.session!.bindExtensions({});
+    if (physical.length > 1) {
+      const sessionAny = current.session as any;
+      if (typeof sessionAny._isRetryableError === "function") {
+        const origIsRetryable = sessionAny._isRetryableError.bind(sessionAny);
+        sessionAny._isRetryableError = (message: AssistantMessage) => {
+          if (origIsRetryable(message)) return true;
+          if (activeChannelIndex >= physical.length - 1) return false;
+          return canFailoverMessage(message, physical[activeChannelIndex]);
+        };
+      }
+    }
     current.session!.agent.toolExecution = "sequential";
     let turns = 0;
     const previousFinish = current.session!.agent.finishTurn;
@@ -508,7 +665,7 @@ async function run(req: RunRequest, current: ActiveRun): Promise<void> {
       if (!workflow || !current.session) return;
       const stats = current.session.getSessionStats();
       const active = new Set(current.session.getActiveToolNames());
-      const declarations = current.session.getAllTools().filter(t => active.has(t.name)).map(t => ({ name: t.name, description: t.description, parameters: t.parameters }));
+      const declarations = current.session.getAllTools().filter(t => active.has(t.name)).map(t => ({ name: t.name, description: t.description, parameters: t.parameters, ...(t.outputSchema ? { outputSchema: t.outputSchema } : {}) }));
       void send({ type: "event", event: { type: "session_metrics", data: {
         sessionId: stats.sessionId, tokens: stats.tokens.total, context: stats.contextUsage,
         toolCount: active.size, toolDefinitionBytes: Buffer.byteLength(JSON.stringify(declarations)),
@@ -518,6 +675,7 @@ async function run(req: RunRequest, current: ActiveRun): Promise<void> {
     metrics();
     current.session.subscribe(event => {
       const e = event as any;
+      if (e.type === "message_end" && e.message?.role === "assistant") diagnostic.event({ type: "session_assistant_end", message: e.message });
       if (e.type === "message_end" || e.type === "compaction_end" || e.type === "agent_settled") metrics();
       let data: unknown = e;
       if (e.type === "compaction_end") data = { ...e, sessionFile: manager?.getSessionFile(), sessionEntryId: manager?.getLeafId() };
@@ -550,21 +708,29 @@ async function run(req: RunRequest, current: ActiveRun): Promise<void> {
     status = current.canceled ? "canceled" : "failed";
     failure = error instanceof Error ? error.message : String(error);
   } finally {
+    await diagnostic.flush();
     // Pi may omit a truncated turn from its projected messages. Commit that
     // fragment before export so the next resume can continue from it.
     const truncatedText = status === "output_truncated" ? assistantPlainText(lastAssistant) : "";
     const truncatedReasoning = status === "output_truncated" ? assistantReasoning(lastAssistant) : "";
     if (manager && truncatedText && !historyHasAssistantFragment(exportHistory(current.session?.messages ?? []), truncatedText)) {
       const content: AssistantMessage["content"] = [];
-      if (truncatedReasoning && (req.model.api ?? "openai-completions") !== "anthropic-messages") content.push({ type: "thinking", thinking: truncatedReasoning });
+      if (truncatedReasoning && (req.model.api ?? "openai-completions") !== "anthropic-messages") {
+        content.push({
+          type: "thinking",
+          thinking: truncatedReasoning,
+          ...((req.model.api ?? "openai-completions") === "openai-completions" ? { thinkingSignature: "reasoning_content" } : {}),
+        });
+      }
       content.push({ type: "text", text: truncatedText });
       manager.appendMessage({ role: "assistant", content, api: req.model.api ?? "openai-completions",
         provider: "cyberstrike", model: req.model.id, usage: emptyUsage(), stopReason: "stop", timestamp: Date.now() });
     }
     const response = status === "output_truncated" ? truncatedText : current.session?.getLastAssistantText() ?? "";
+    const sessionTotalTokens = current.session?.getSessionStats().tokens.total ?? 0;
     let history: unknown = exportHistory(current.session?.messages ?? []);
     if (status === "output_truncated") history = ensureTruncatedAssistantHistory(history as Record<string, unknown>[], truncatedText, truncatedReasoning);
-    const result: Record<string, unknown> = { response, history, ...(directResult ?? {}), status, error: failure, sessionFile: manager?.getSessionFile() };
+    const result: Record<string, unknown> = { response, history, ...(sessionTotalTokens > 0 ? { totalTokens: sessionTotalTokens } : {}), ...(directResult ?? {}), status, error: failure, sessionFile: manager?.getSessionFile() };
     if (status === "output_truncated") {
       result.response = truncatedText;
       result.history = history;
@@ -602,11 +768,32 @@ async function command(record: any): Promise<void> {
       generationAbort: new AbortController(),
       steeringBeforeSession: [],
       pending: new Map(),
+      nativeGrants: new Set(),
     };
     activeRun = current;
     started = true;
     void run(record.request, current);
-  } else if (record.type === "tool_result") {
+  } else if (record.type === "native_grant") {
+    const current=activeRun;
+    if(!current || !current.pending.has(record.call?.id) || current.nativeGrants.has(record.call.id)) throw new Error("Invalid native grant");
+    current.nativeGrants.add(record.call.id);
+    const parent=record.call;
+    const operationHost: ToolDefinition={name:parent.name,label:parent.name,description:"Host IO",parameters:{} as never,
+      execute:async(_id,args,signal)=>{
+        const id=current.id+":operation-"+(++current.toolSequence);
+        const reply=await new Promise<ToolReply>((resolve,reject)=>{
+          if(signal?.aborted){reject(new Error("Operation canceled"));return;}
+          current.pending.set(id,{resolve,reject});
+          void send({type:"native_operation",parentId:parent.id,call:{id,name:parent.name,arguments:args}}).catch(reject);
+        });
+        return {content:[{type:"text",text:reply.content}],isError:reply.isError,structuredContent:reply.structuredContent as never,details:{structuredContent:reply.structuredContent}};
+      }};
+    try {
+      const tool=nativeHostTool(operationHost,current.workingDir || process.cwd());
+      const result:any=await tool.execute(parent.providerId || parent.id,parent.arguments,current.generationAbort.signal,undefined,{} as any);
+      await send({type:"native_result",parentId:parent.id,nativeResult:{content:result.content.filter((b:any)=>b.type==="text").map((b:any)=>b.text).join("\n"),images:result.content.filter((b:any)=>b.type==="image").map((b:any)=>({data:b.data,mimeType:b.mimeType})),isError:!!result.isError,structuredContent:result.structuredContent === undefined ? undefined : (result.structuredContent && typeof result.structuredContent === "object" && !Array.isArray(result.structuredContent) ? result.structuredContent : {_pi_native_value:result.structuredContent})}});
+    }catch(e){await send({type:"native_result",parentId:parent.id,nativeResult:{isError:true,content:e instanceof Error?e.message:String(e)}});}
+  } else if (record.type === "tool_result" || record.type === "native_operation_result") {
     const call = activeRun?.pending.get(record.id);
     if (call && activeRun) { activeRun.pending.delete(record.id); call.resolve(record.result); }
   } else if (record.type === "cancel") {
@@ -631,6 +818,12 @@ process.stdin.on("data", (chunk: Buffer) => {
 });
 process.stdin.on("end", () => {
   stdinEnded = true;
+  try {
+    reader.finish();
+  } catch (error) {
+    void fatal(error);
+    return;
+  }
   if (activeRun) void command({ type: "cancel" });
   else { rmSync(scratchRoot, { recursive: true, force: true }); process.exit(0); }
 });
@@ -640,4 +833,4 @@ async function fatal(error: unknown): Promise<void> {
   rmSync(scratchRoot, { recursive: true, force: true });
   process.exit(1);
 }
-await send({ type: "ready", version: PROTOCOL_VERSION, runtime: "pi", sdkVersion: "1.7.0" });
+await send({ type: "ready", version: PROTOCOL_VERSION, runtime: "pi", sdkVersion: "1.10.0" });

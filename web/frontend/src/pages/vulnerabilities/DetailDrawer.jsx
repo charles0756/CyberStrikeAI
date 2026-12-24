@@ -1,5 +1,6 @@
 /** 漏洞详情抽屉：概览 / 复现与证据 / 关联 / 下载报告（GET /:id/context 提供上下文）。 */
 import { useEffect, useState } from 'react';
+import { useT } from '../../lib/i18n';
 import { useNavigate } from 'react-router-dom';
 import { Button, Collapse, Radio, RadioGroup, SideSheet, Space, Spin, Tabs, Tag, Timeline, Typography } from '@douyinfe/semi-ui';
 import { IconDelete, IconEdit, IconPlay, IconRefresh } from '@douyinfe/semi-icons';
@@ -10,6 +11,7 @@ import {
     CopyButton, ErrorBanner, KeyValueList, MarkdownView, SeverityTag, StatusTag, toastError, toastSuccess
 } from '../../components/ui';
 import { historyText, hostPortText, hostText, shortId, statusText } from './shared';
+import { EvidencePanel } from '../evidence';
 import RetestModal from './RetestModal';
 
 const { Text, Paragraph } = Typography;
@@ -27,6 +29,7 @@ function Section({ title, extra, children }) {
 }
 
 function RelatedFacts({ vulnerability }) {
+    const t = useT();
     const navigate = useNavigate();
     const [facts, setFacts] = useState([]);
     useEffect(() => {
@@ -42,7 +45,7 @@ function RelatedFacts({ vulnerability }) {
     }, [vulnerability?.project_id, vulnerability?.id]);
     if (!facts.length) return null;
     return (
-        <Section title="同一项目事实">
+        <Section title={t('projects.sameProjectFacts')}>
             {facts.map(fact => (
                 <div key={fact.id} className="vulnerability-history-item">
                     <Text>{fact.summary || fact.fact_key}</Text>
@@ -52,7 +55,7 @@ function RelatedFacts({ vulnerability }) {
                             theme="borderless"
                             onClick={() => navigate(`/chat?conversation=${encodeURIComponent(fact.source_conversation_id)}`)}
                         >
-                            打开来源会话
+                            {t('projects.originConversation')}
                         </Button>
                     ) : null}
                 </div>
@@ -243,14 +246,14 @@ export default function DetailDrawer({
                             <Narrative
                                 title={t('vulnerabilityPage.qualityReview', null, '五维对抗复核')}
                                 content={[
-                                    `可达性：${vuln.quality.reachability || '—'}`,
-                                    `前置条件：${vuln.quality.preconditions || '—'}`,
-                                    `可复现性：${vuln.quality.reproducibility || '—'}`,
-                                    `范围：${vuln.quality.scope || '—'}`,
-                                    `影响：${vuln.quality.impact || '—'}`,
-                                    `对照组可达：${vuln.quality.control_reachable ? '是' : '否'}`,
-                                    `机理已失效：${vuln.quality.mechanism_invalid ? '是' : '否'}`,
-                                    vuln.quality.blocked_by ? `受阻：${vuln.quality.blocked_by}` : ''
+                                    t('vulnerabilityPage.qualityLineReachability', { value: vuln.quality.reachability || '—' }, `可达性：${vuln.quality.reachability || '—'}`),
+                                    t('vulnerabilityPage.qualityLinePreconditions', { value: vuln.quality.preconditions || '—' }, `前置条件：${vuln.quality.preconditions || '—'}`),
+                                    t('vulnerabilityPage.qualityLineReproducibility', { value: vuln.quality.reproducibility || '—' }, `可复现性：${vuln.quality.reproducibility || '—'}`),
+                                    t('vulnerabilityPage.qualityLineScope', { value: vuln.quality.scope || '—' }, `范围：${vuln.quality.scope || '—'}`),
+                                    t('vulnerabilityPage.qualityLineImpact', { value: vuln.quality.impact || '—' }, `影响：${vuln.quality.impact || '—'}`),
+                                    t('vulnerabilityPage.qualityLineControlReachable', { value: vuln.quality.control_reachable ? t('common.yes', null, '是') : t('common.no', null, '否') }, `对照组可达：${vuln.quality.control_reachable ? '是' : '否'}`),
+                                    t('vulnerabilityPage.qualityLineMechanismInvalid', { value: vuln.quality.mechanism_invalid ? t('common.yes', null, '是') : t('common.no', null, '否') }, `机理已失效：${vuln.quality.mechanism_invalid ? '是' : '否'}`),
+                                    vuln.quality.blocked_by ? t('vulnerabilityPage.qualityLineBlockedBy', { value: vuln.quality.blocked_by }, `受阻：${vuln.quality.blocked_by}`) : ''
                                 ].filter(Boolean).join('\n')}
                             />
                         ) : null}
@@ -305,6 +308,7 @@ export default function DetailDrawer({
                         </Section>
                     </Tabs.TabPane>
 
+                    <Tabs.TabPane tab={t('evidence.httpRawTab', null, 'HTTP 原始证据')} itemKey="http-evidence">{tab === 'http-evidence' && <EvidencePanel vulnerabilityId={vulnId} />}</Tabs.TabPane>
                     <Tabs.TabPane tab={t('vulnerabilityPage.detailRelations', null, '关联')} itemKey="relations">
                         <Section title={t('vulnerabilityPage.detailProject', null, '所属项目')}>
                             {vuln.project_id ? (
